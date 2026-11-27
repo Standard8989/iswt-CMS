@@ -1,0 +1,549 @@
+//! ユニットテスト＆HTTP ルーティング自動テスト (`cargo test`)。
+//!
+//! 実際のポートを開かずに `tower::ServiceExt::oneshot()` を使って、
+//! ログイン → 署名 Cookie 取得 → CSRF 付き編集・削除・日記・ファイル添付の一連の流れを検証する。
+
+use std::{fs, sync::Arc};
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode, header},
+};
+use http_body_util::BodyExt;
+use tempfile::TempDir;
+use tower::ServiceExt;
+use tower_cookies::Key;
+
+use crate::{
+    AppState,
+    auth::{AuthState, hash_password, verify_password},
+    build_app,
+    content::{is_valid_diary_date, normalize_slug, normalize_writable_slug},
+    render::render_markdown,
+    upload::sanitize_upload_filename,
+};
+
+const TEST_PASSWORD: &str = "super-secret-test-pw";
+
+fn setup_test_app(cookie_secure: bool) -> (Router, TempDir, std::path::PathBuf) {
+    let dir = TempDir::new().expect("create temp dir");
+    let root = dir.path();
+
+    let content_dir = root.join("content");
+    let dev_dir = content_dir.join("dev");
+    let templates_dir = root.join("templates");
+    let styles_dir = root.join("static/styles");
+    let data_dir = root.join("static/data");
+    fs::create_dir_all(&dev_dir).unwrap();
+    fs::create_dir_all(&templates_dir).unwrap();
+    fs::create_dir_all(&styles_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+
+    fs::write(content_dir.join("index.md"), "# トップページ\n\nこんにちは。\n").unwrap();
+    fs::write(content_dir.join("about.md"), "# このサイトについて\n\n紹介文。\n").unwrap();
+    fs::write(dev_dir.join("index.md"), "# 開発メモ\n\n中身。\n").unwrap();
+    fs::write(content_dir.join("menu.md"), "### メニュー\n\n- [Top](/)\n").unwrap();
+    fs::write(styles_dir.join("homepage.css"), "body { color: #002; }\n").unwrap();
+    fs::copy("templates/layout.html", templates_dir.join("layout.html")).unwrap();
+
+    let pw_hash = hash_password(TEST_PASSWORD).expect("hash test password");
+    let auth = AuthState::new(Some(pw_hash), Key::generate(), cookie_secure);
+
+    let state = Arc::new(AppState {
+        site_title: "Standard".to_string(),
+        site_comment: "Test site".to_string(),
+        author: "standard".to_string(),
+        content_dir: content_dir.clone(),
+        template_path: templates_dir.join("layout.html"),
+        styles_dir,
+        data_dir,
+        auth,
+    });
+
+    (build_app(state), dir, content_dir)
+}
+
+async fn send_request(
+    app: &Router,
+    req: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn send_get(app: &Router, uri: &str, cookie: Option<&str>) -> (StatusCode, String) {
+    let mut builder = Request::builder().method("GET").uri(uri);
+    if let Some(c) = cookie {
+        builder = builder.header(header::COOKIE, c);
+    }
+    let (status, _, body) = send_request(app, builder.body(Body::empty()).unwrap()).await;
+    (status, body)
+}
+
+async fn send_form_post(
+    app: &Router,
+    uri: &str,
+    cookie: Option<&str>,
+    pairs: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let encoded = form_encode(pairs);
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(c) = cookie {
+        builder = builder.header(header::COOKIE, c);
+    }
+    send_request(app, builder.body(Body::from(encoded)).unwrap()).await
+}
+
+fn form_encode(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// `Set-Cookie` ヘッダから `name=value` 部分（次のリクエストの `Cookie:` に送る文字列）を抜き出す。
+fn extract_session_cookie_pair(headers: &axum::http::HeaderMap) -> Option<String> {
+    for val in headers.get_all(header::SET_COOKIE) {
+        let s = val.to_str().ok()?;
+        if s.starts_with("iswt_session=") {
+            return s.split(';').next().map(ToString::to_string);
+        }
+    }
+    None
+}
+
+/// HTML 中の `name="csrf_token" value="..."`（またはシングルクォート版）を抜き出す。
+fn extract_csrf_token(html: &str) -> Option<String> {
+    for (marker, quote) in [
+        ("name=\"csrf_token\" value=\"", '"'),
+        ("name='csrf_token' value='", '\''),
+    ] {
+        if let Some(idx) = html.find(marker) {
+            let rest = &html[idx + marker.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn login_and_get_cookie_and_csrf(app: &Router) -> (String, String) {
+    let (status, headers, _) = send_form_post(
+        app,
+        "/_admin/login",
+        None,
+        &[("password", TEST_PASSWORD), ("next", "/")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let set_cookie = headers
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("Secure"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+
+    let cookie_pair = extract_session_cookie_pair(&headers).expect("session cookie");
+    let (status, home_html) = send_get(app, "/", Some(&cookie_pair)).await;
+    assert_eq!(status, StatusCode::OK);
+    let csrf = extract_csrf_token(&home_html).expect("csrf token in admin bar");
+    (cookie_pair, csrf)
+}
+
+#[test]
+fn normalize_slug_accepts_normal_paths_and_blocks_traversal() {
+    assert_eq!(normalize_slug(""), Some("index".to_string()));
+    assert_eq!(normalize_slug("about.html"), Some("about".to_string()));
+    assert_eq!(normalize_slug("dev/"), Some("dev/index".to_string()));
+    assert_eq!(normalize_slug("../etc/passwd"), None);
+    assert_eq!(normalize_slug(".env"), None);
+    assert_eq!(normalize_slug("a\\b"), None);
+
+    assert_eq!(normalize_writable_slug("_admin/hack"), None);
+    assert_eq!(normalize_writable_slug("styles/foo"), None);
+    assert_eq!(normalize_writable_slug("notes/rust_intro"), Some("notes/rust_intro".to_string()));
+}
+
+#[test]
+fn markdown_renders_headings_and_links() {
+    let html = render_markdown("# 見出し\n\n- [GitHub](https://github.com/)\n");
+    assert!(html.contains("<h1>見出し</h1>"));
+    assert!(html.contains("href=\"https://github.com/\""));
+}
+
+#[test]
+fn argon2_password_hash_verifies_correctly() {
+    let hash = hash_password("my-pass-123").unwrap();
+    assert!(hash.starts_with("$argon2"));
+    assert!(verify_password("my-pass-123", &hash));
+    assert!(!verify_password("wrong-pass", &hash));
+}
+
+#[test]
+fn upload_filename_sanitizer_blocks_unsafe_and_xss_types() {
+    assert_eq!(sanitize_upload_filename("photo.png"), Some("photo.png".to_string()));
+    assert_eq!(sanitize_upload_filename("C:\\fakepath\\pic_01.jpg"), Some("pic_01.jpg".to_string()));
+    assert_eq!(sanitize_upload_filename("evil.html"), None);
+    assert_eq!(sanitize_upload_filename("vector.svg"), None);
+    assert_eq!(sanitize_upload_filename("../secret.png"), Some("secret.png".to_string()));
+    assert_eq!(sanitize_upload_filename(".hidden.png"), None);
+    assert_eq!(sanitize_upload_filename("bad name.png"), None);
+}
+
+#[test]
+fn diary_date_validator_checks_calendar_dates() {
+    assert!(is_valid_diary_date("2026-11-28"));
+    assert!(!is_valid_diary_date("2026-02-30"));
+    assert!(!is_valid_diary_date("not-a-date"));
+}
+
+#[tokio::test]
+async fn http_routes_serve_pages_styles_and_block_traversal() {
+    let (app, _guard, _) = setup_test_app(true);
+
+    let (status, html) = send_get(&app, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("<title>トップページ - Standard</title>"));
+    assert!(html.contains("こんにちは。"));
+    assert!(!html.contains("このカッコ形式"));
+    assert!(!html.contains("ログアウト"));
+
+    let (status, html) = send_get(&app, "/about.html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("このサイトについて"));
+
+    let (status, html) = send_get(&app, "/dev/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("開発メモ"));
+
+    let (status, html) = send_get(&app, "/pagelist.html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("/about.html"));
+    assert!(!html.contains("menu.md"));
+
+    let (status, css) = send_get(&app, "/styles/homepage.css", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(css.contains("color: #002"));
+
+    let (status, _) = send_get(&app, "/missing.html", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = send_get(&app, "/../Cargo.toml", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn auth_protects_admin_routes_and_rejects_tampered_cookies_and_bad_csrf() {
+    let (app, _guard, _) = setup_test_app(true);
+
+    // 未ログインで管理画面へ行く場合はログインページへリダイレクト
+    let (status, _) = send_get(&app, "/_admin/new", None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // 誤パスワードは 401
+    let (status, headers, body) = send_form_post(
+        &app,
+        "/_admin/login",
+        None,
+        &[("password", "wrong"), ("next", "https://evil.example/")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(extract_session_cookie_pair(&headers).is_none());
+    assert!(body.contains("パスワードが違います"));
+
+    // 正常ログイン（オープンリダイレクト先 `https://evil.example/` は `/` に落とされる）
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    // Cookie の値を 1 文字改ざんすると署名検証に失敗して弾かれる
+    let tampered = format!("{cookie}x");
+    let (status, _) = send_get(&app, "/_admin/new", Some(&tampered)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // CSRF トークン不正は 403 で拒否
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/save",
+        Some(&cookie),
+        &[
+            ("csrf_token", "invalid-token"),
+            ("slug", "hacked"),
+            ("markdown", "# nope"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // ログアウト後は元 Cookie でも管理画面に入れない
+    let (status, out_headers, _) = send_form_post(
+        &app,
+        "/_admin/logout",
+        Some(&cookie),
+        &[("csrf_token", &csrf)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(
+        out_headers
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("iswt_session=;")
+    );
+}
+
+#[tokio::test]
+async fn create_edit_delete_page_and_preserve_brackets_without_kukiki_bug() {
+    let (app, _guard, content_dir) = setup_test_app(true);
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    // Kukiki で問題になった `[...]` ブロックを含む新規ページ作成
+    let body_v1 = "# テスト記事\n\n[2026-11-28]\n本文です。\n";
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/save",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("is_new", "1"),
+            ("slug", "notes/test_page"),
+            ("markdown", body_v1),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/notes/test_page.html");
+    assert_eq!(
+        fs::read_to_string(content_dir.join("notes/test_page.md")).unwrap(),
+        body_v1
+    );
+
+    // `[...]` ブロックを削除した内容で更新 → ちゃんと消えること
+    let body_v2 = "# テスト記事\n\nブロックを消しました。\n";
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/save",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("slug", "notes/test_page"),
+            ("markdown", body_v2),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let saved = fs::read_to_string(content_dir.join("notes/test_page.md")).unwrap();
+    assert_eq!(saved, body_v2);
+    assert!(!saved.contains("[2026-11-28]"));
+
+    let (status, html) = send_get(&app, "/notes/test_page.html", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("ブロックを消しました。"));
+
+    // ページ削除後は 404 になり、空の親ディレクトリも掃除される
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/delete",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("slug", "notes/test_page")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(!content_dir.join("notes/test_page.md").exists());
+    assert!(!content_dir.join("notes").exists());
+
+    let (status, _) = send_get(&app, "/notes/test_page.html", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn diary_save_and_index_listing_work() {
+    let (app, _guard, content_dir) = setup_test_app(true);
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/diary",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("date", "2026-11-28"),
+            ("title", "お兄ちゃんのお風呂待ち"),
+            ("body", "テストも全部通すぞ。"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/diary/2026-11-28.html");
+    assert!(content_dir.join("diary/2026-11-28.md").is_file());
+
+    let (status, html) = send_get(&app, "/diary/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("お兄ちゃんのお風呂待ち"));
+    assert!(html.contains("テストも全部通すぞ。"));
+}
+
+fn build_multipart_request(
+    cookie: &str,
+    csrf: &str,
+    filename: &str,
+    content_type: &str,
+    data: &[u8],
+) -> Request<Body> {
+    let boundary = "----iswtTestBoundary";
+    let mut multipart_body = Vec::new();
+    multipart_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n{csrf}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+             Content-Type: {content_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    multipart_body.extend_from_slice(data);
+    multipart_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    Request::builder()
+        .method("POST")
+        .uri("/_admin/files/upload")
+        .header(header::COOKIE, cookie)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(multipart_body))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn file_upload_serve_and_delete_work_safely() {
+    let (app, _guard, _) = setup_test_app(true);
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    let req = build_multipart_request(
+        &cookie,
+        &csrf,
+        "sample_img.png",
+        "image/png",
+        b"\x89PNG\r\n\x1a\nFAKEPNG",
+    );
+    let (status, _, _) = send_request(&app, req).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // `/data/sample_img.png` で配信され、`nosniff` ヘッダが付くこと
+    let req_get = Request::builder()
+        .method("GET")
+        .uri("/data/sample_img.png")
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, _) = send_request(&app, req_get).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+
+    // ファイル一覧に出て、削除できること
+    let (status, list_html) = send_get(&app, "/_admin/files", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list_html.contains("![sample_img.png](/data/sample_img.png)"));
+
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/files/delete",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("filename", "sample_img.png")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let (status, _) = send_get(&app, "/data/sample_img.png", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn security_guards_enforce_rate_limit_upload_allowlist_and_protected_pages() {
+    let (app, _guard, _) = setup_test_app(true);
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    // 1. 危険な拡張子 (.html) のアップロードは 400 で拒否
+    let bad_req = build_multipart_request(
+        &cookie,
+        &csrf,
+        "evil.html",
+        "text/html",
+        b"<script>alert(1)</script>",
+    );
+    let (status, _, _) = send_request(&app, bad_req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 2. index / menu の削除と既存ページへの新規上書きは拒否される
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/delete",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("slug", "index")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/save",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("is_new", "1"),
+            ("slug", "about"),
+            ("markdown", "# overwrite"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. 10 回連続ログイン失敗後は 429 Too Many Requests でロックされる
+    for _ in 0..10 {
+        let (status, _, _) = send_form_post(
+            &app,
+            "/_admin/login",
+            None,
+            &[("password", "wrong-pw")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/login",
+        None,
+        &[("password", TEST_PASSWORD)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}

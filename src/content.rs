@@ -1,0 +1,859 @@
+//! Markdown コンテンツ管理モジュール（パス安全検証・一覧収集・アトミック書き込み・編集/削除/日記）。
+
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
+
+use axum::{
+    extract::{Form, Path as AxumPath, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Redirect, Response},
+};
+use chrono::Local;
+use serde::Deserialize;
+use tempfile::NamedTempFile;
+use tower_cookies::Cookies;
+
+use crate::{
+    AppState,
+    auth::{AdminSession, current_session, require_admin, verify_csrf},
+    render::{LayoutPage, escape_html, extract_title, render_layout, render_markdown, render_message_page},
+};
+
+/// 左ペイン「最近の更新」や右ペイン「ページ一覧」で使うページ要約情報。
+#[derive(Clone, Debug)]
+pub struct PageSummary {
+    pub url: String,
+    pub title: String,
+    pub modified: SystemTime,
+}
+
+/// 同一ファイルシステム上で一時ファイルへ書き込み＋`sync_all`＋`rename`（`persist`）を行い、
+/// 書き込み途中のクラッシュや同時アクセスでファイルが壊れるのを防ぐアトミック書き込みヘルパー。
+pub fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent_dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = NamedTempFile::new_in(parent_dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// リクエストパスを安全なコンテンツスラッグへ正規化し、パストラバーサル等を遮断する。
+///
+/// 戻り値 `Option<String>`: 正常なら `Some("...")`、危険・不正なパスなら `None`。
+/// 例: `"about.html"` -> `Some("about")`, `"dev/"` -> `Some("dev/index")`, `"../etc"` -> `None`
+pub fn normalize_slug(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Some("index".to_string());
+    }
+
+    let had_trailing_slash = trimmed.ends_with('/');
+    let without_suffix = trimmed
+        .trim_end_matches('/')
+        .strip_suffix(".html")
+        .unwrap_or_else(|| trimmed.trim_end_matches('/'));
+
+    let mut parts = Vec::new();
+    for seg in without_suffix.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
+            return None;
+        }
+        if seg.contains('\\') || seg.contains('\0') || seg.contains(':') {
+            return None;
+        }
+        parts.push(seg);
+    }
+
+    if parts.is_empty() {
+        return Some("index".to_string());
+    }
+    if had_trailing_slash {
+        parts.push("index");
+    }
+    Some(parts.join("/"))
+}
+
+/// 作成・保存・削除の対象として許可する安全なスラッグかを検査する。
+/// システム予約ルート (`_admin`, `styles`, `data`, `pagelist`) や空白・制御文字を拒否する。
+pub fn normalize_writable_slug(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(".md");
+    let slug = normalize_slug(trimmed)?;
+    let first = slug.split('/').next().unwrap_or("");
+    if matches!(first, "_admin" | "styles" | "data" | "pagelist") {
+        return None;
+    }
+    if slug.split('/').any(|seg| {
+        seg.starts_with('_')
+            || seg.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '<' | '>'))
+    }) {
+        return None;
+    }
+    Some(slug)
+}
+
+/// スラッグに対応する `.md` ファイルの実パスを解決する（`{slug}.md` 優先、無ければ `{slug}/index.md`）。
+pub fn resolve_content_file(content_dir: &Path, slug: &str) -> Option<PathBuf> {
+    let direct = content_dir.join(format!("{slug}.md"));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let dir_index = content_dir.join(slug).join("index.md");
+    if dir_index.is_file() {
+        return Some(dir_index);
+    }
+    None
+}
+
+/// スラッグをサイト上の公開 URL へ変換する。
+pub fn slug_to_url(slug: &str) -> String {
+    if slug == "index" {
+        "/".to_string()
+    } else if let Some(prefix) = slug.strip_suffix("/index") {
+        format!("/{prefix}/")
+    } else {
+        format!("/{slug}.html")
+    }
+}
+
+/// `content_dir` 配下の全ページを収集し、更新日時の新しい順（同時刻なら URL 昇順）で返す。
+pub fn collect_pages(content_dir: &Path) -> Vec<PageSummary> {
+    let mut out = Vec::new();
+    collect_pages_recursive(content_dir, content_dir, &mut out);
+    out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.url.cmp(&b.url)));
+    out
+}
+
+fn collect_pages_recursive(root: &Path, dir: &Path, out: &mut Vec<PageSummary>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_pages_recursive(root, &path, out);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        if path.parent() == Some(root) && (name_str == "menu.md" || name_str == "pagelist.md") {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_no_ext = rel.with_extension("");
+        let slug = rel_no_ext.to_string_lossy().replace('\\', "/");
+        let url = slug_to_url(&slug);
+
+        let title = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| extract_title(&s))
+            .unwrap_or_else(|| slug.clone());
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+
+        out.push(PageSummary {
+            url,
+            title,
+            modified,
+        });
+    }
+}
+
+// ------------------------------------------------------------------
+// 公開ページの閲覧ハンドラ
+// ------------------------------------------------------------------
+
+/// `GET /` — トップページ (`content/index.md`) の描画。
+pub async fn show_index(State(state): State<Arc<AppState>>, cookies: Cookies) -> Response {
+    let session = current_session(&state, &cookies);
+    render_markdown_page(&state, session.as_ref(), "index", false).await
+}
+
+/// `GET /{*path}` — 個別 Markdown ページ（または `/diary/` 一覧フォールバック）の描画。
+pub async fn show_page(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    AxumPath(raw_path): AxumPath<String>,
+) -> Response {
+    let session = current_session(&state, &cookies);
+    let Some(slug) = normalize_slug(&raw_path) else {
+        return render_not_found(&state, session.as_ref(), &raw_path).await;
+    };
+
+    // `/diary` または `/diary/` にアクセスした時、`content/diary/index.md` が無ければ
+    // 自動的に日記エントリ (`content/diary/*.md`) の日付降順まとめページを描画する。
+    if (slug == "diary" || slug == "diary/index")
+        && resolve_content_file(&state.content_dir, &slug).is_none()
+    {
+        return render_diary_index(&state, session.as_ref());
+    }
+
+    render_markdown_page(&state, session.as_ref(), &slug, true).await
+}
+
+/// `GET /pagelist`, `GET /pagelist.html` — サイト内ページ一覧の描画。
+pub async fn show_pagelist(State(state): State<Arc<AppState>>, cookies: Cookies) -> Response {
+    let session = current_session(&state, &cookies);
+    let pages = collect_pages(&state.content_dir);
+    let mut body = String::from("<h1>ページ一覧</h1>\n<ul>\n");
+    for page in &pages {
+        body.push_str(&format!(
+            "  <li><a href=\"{}\">{}</a></li>\n",
+            escape_html(&page.url),
+            escape_html(&page.title)
+        ));
+    }
+    body.push_str("</ul>\n");
+
+    render_layout(
+        &state,
+        LayoutPage {
+            page_title: "ページ一覧",
+            content_html: &body,
+            show_breadcrumbs: true,
+            status: StatusCode::OK,
+            session: session.as_ref(),
+            edit_slug: None,
+        },
+    )
+}
+
+async fn render_markdown_page(
+    state: &AppState,
+    session: Option<&AdminSession>,
+    slug: &str,
+    show_breadcrumbs: bool,
+) -> Response {
+    let Some(md_path) = resolve_content_file(&state.content_dir, slug) else {
+        return render_not_found(state, session, slug).await;
+    };
+
+    let Ok(markdown) = fs::read_to_string(&md_path) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read page").into_response();
+    };
+
+    let page_title = extract_title(&markdown).unwrap_or_else(|| slug.to_string());
+    let content_html = render_markdown(&markdown);
+    render_layout(
+        state,
+        LayoutPage {
+            page_title: &page_title,
+            content_html: &content_html,
+            show_breadcrumbs,
+            status: StatusCode::OK,
+            session,
+            edit_slug: Some(slug),
+        },
+    )
+}
+
+async fn render_not_found(
+    state: &AppState,
+    session: Option<&AdminSession>,
+    label: &str,
+) -> Response {
+    let mut body = format!(
+        "<div class='entry'>\n<h2>404 Not Found</h2>\n<p>ページ <code>{}</code> が見つかりませんでした。</p>\n",
+        escape_html(label)
+    );
+    // 管理者としてログイン中かつ作成可能なスラッグなら「新規作成」リンクを出す。
+    if session.is_some()
+        && let Some(writable) = normalize_writable_slug(label)
+    {
+        body.push_str(&format!(
+            "<p><a href=\"/_admin/new?slug={}\">このページ ({}) を新規作成する</a></p>\n",
+            escape_html(&writable),
+            escape_html(&writable)
+        ));
+    }
+    body.push_str("</div>\n");
+
+    render_layout(
+        state,
+        LayoutPage {
+            page_title: "Not Found",
+            content_html: &body,
+            show_breadcrumbs: true,
+            status: StatusCode::NOT_FOUND,
+            session,
+            edit_slug: None,
+        },
+    )
+}
+
+/// `content/diary/*.md` を日付（ファイル名）降順で並べて `div.entry` 枠で表示する日記まとめページ。
+fn render_diary_index(state: &AppState, session: Option<&AdminSession>) -> Response {
+    let diary_dir = state.content_dir.join("diary");
+    let mut files: Vec<(String, PathBuf)> = fs::read_dir(&diary_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                return None;
+            }
+            let stem = path.file_stem()?.to_string_lossy().to_string();
+            if stem == "index" || stem.starts_with('.') {
+                return None;
+            }
+            Some((stem, path))
+        })
+        .collect();
+
+    // `YYYY-MM-DD` 形式を新しい日付順に並べる。
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut body = String::from("<h1>日記</h1>\n");
+    if session.is_some() {
+        body.push_str("<p><a href=\"/_admin/diary\">今日の日記を書く</a></p>\n");
+    }
+    if files.is_empty() {
+        body.push_str("<p>まだ日記エントリはありません。</p>\n");
+    } else {
+        for (stem, path) in files.iter().take(20) {
+            let Ok(md) = fs::read_to_string(path) else {
+                continue;
+            };
+            let title = extract_title(&md).unwrap_or_else(|| stem.clone());
+            let entry_html = render_markdown(&md);
+            body.push_str(&format!(
+                "<div class='entry'>\n<h2><a href=\"/diary/{}.html\">{}</a></h2>\n{}\n</div>\n",
+                escape_html(stem),
+                escape_html(&title),
+                entry_html
+            ));
+        }
+    }
+
+    render_layout(
+        state,
+        LayoutPage {
+            page_title: "日記",
+            content_html: &body,
+            show_breadcrumbs: true,
+            status: StatusCode::OK,
+            session,
+            edit_slug: None,
+        },
+    )
+}
+
+// ------------------------------------------------------------------
+// 管理者用 作成・編集・削除・日記フォームハンドラ
+// ------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct NewPageQuery {
+    slug: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SavePageForm {
+    csrf_token: String,
+    slug: String,
+    markdown: String,
+    /// `1` なら新規作成モード（既存ファイルの上書きを防ぐため確認）。
+    is_new: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DeletePageForm {
+    csrf_token: String,
+    slug: String,
+}
+
+#[derive(Deserialize)]
+pub struct DiaryQuery {
+    date: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DiarySaveForm {
+    csrf_token: String,
+    date: String,
+    title: String,
+    body: String,
+}
+
+fn render_editor_page(
+    state: &AppState,
+    session: &AdminSession,
+    slug: &str,
+    markdown: &str,
+    is_new: bool,
+    error_msg: Option<&str>,
+) -> Response {
+    let heading = if is_new {
+        "新規ページ作成".to_string()
+    } else {
+        format!("ページ編集: {slug}")
+    };
+
+    let mut body = format!("<div class='entry'>\n<h2>{}</h2>\n", escape_html(&heading));
+    if let Some(err) = error_msg {
+        body.push_str(&format!(
+            "<div class='notice error'>{}</div>\n",
+            escape_html(err)
+        ));
+    }
+
+    body.push_str("<form class='cms-form' method='post' action='/_admin/save'>\n");
+    body.push_str(&format!(
+        "<input type='hidden' name='csrf_token' value='{}'>\n",
+        escape_html(&session.csrf_token)
+    ));
+    if is_new {
+        body.push_str("<input type='hidden' name='is_new' value='1'>\n");
+        body.push_str(&format!(
+            "<p><label for='slug'>ページパス（スラッグ）:</label><br>\n\
+             <input id='slug' name='slug' type='text' size='40' value='{}' placeholder='例: about または dev/memo' required><br>\n\
+             <small><code>about</code> と入れると <code>content/about.md</code>（URL: <code>/about.html</code>）として保存されます。</small></p>\n",
+            escape_html(slug)
+        ));
+    } else {
+        body.push_str(&format!(
+            "<input type='hidden' name='slug' value='{}'>\n\
+             <p>対象ファイル: <code>{}</code> (<a href='{}'>現在のページを見る</a>)</p>\n",
+            escape_html(slug),
+            escape_html(&format!("{slug}.md")),
+            escape_html(&slug_to_url(slug))
+        ));
+    }
+
+    body.push_str(&format!(
+        "<p><label for='markdown'>本文 (Markdown):</label><br>\n\
+         <textarea id='markdown' name='markdown' class='editor'>{}</textarea></p>\n\
+         <p><input type='submit' value='保存する'></p>\n\
+         </form>\n",
+        escape_html(markdown)
+    ));
+
+    // 既存ページ（かつ大切な `index` と `menu` 以外）なら削除フォームを下部に配置する。
+    if !is_new && slug != "index" && slug != "menu" {
+        body.push_str(&format!(
+            "<hr>\n<form class='cms-form' method='post' action='/_admin/delete' onsubmit=\"return confirm('本当にこのページを削除しますか？');\">\n\
+             <input type='hidden' name='csrf_token' value='{}'>\n\
+             <input type='hidden' name='slug' value='{}'>\n\
+             <p><input type='submit' value='このページを削除する'></p>\n\
+             </form>\n",
+            escape_html(&session.csrf_token),
+            escape_html(slug)
+        ));
+    }
+
+    body.push_str("</div>\n");
+
+    let status = if error_msg.is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+
+    render_layout(
+        state,
+        LayoutPage {
+            page_title: &heading,
+            content_html: &body,
+            show_breadcrumbs: true,
+            status,
+            session: Some(session),
+            edit_slug: None,
+        },
+    )
+}
+
+/// `GET /_admin/new` — 新規ページ作成フォーム。
+pub async fn show_new_page(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Query(query): Query<NewPageQuery>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    let initial_slug = query
+        .slug
+        .as_deref()
+        .and_then(normalize_writable_slug)
+        .unwrap_or_default();
+    let template_md = if initial_slug.is_empty() {
+        "# タイトル\n\n".to_string()
+    } else {
+        format!("# {initial_slug}\n\n")
+    };
+    render_editor_page(&state, &session, &initial_slug, &template_md, true, None)
+}
+
+/// `GET /_admin/edit` — トップページ (`index`) の編集フォーム。
+pub async fn show_edit_index(State(state): State<Arc<AppState>>, cookies: Cookies) -> Response {
+    show_edit_slug(state, cookies, "index".to_string()).await
+}
+
+/// `GET /_admin/edit/{*path}` — 指定ページの編集フォーム。
+pub async fn show_edit_page(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    AxumPath(raw_path): AxumPath<String>,
+) -> Response {
+    show_edit_slug(state, cookies, raw_path).await
+}
+
+async fn show_edit_slug(state: Arc<AppState>, cookies: Cookies, raw_path: String) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    let Some(slug) = normalize_writable_slug(&raw_path) else {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::BAD_REQUEST,
+            "不正なページパス",
+            "このページパスは編集できません。",
+        );
+    };
+    let Some(md_path) = resolve_content_file(&state.content_dir, &slug) else {
+        // まだ存在しない（例: `menu` が無い等）場合は新規作成と同じく開けるようにする。
+        let initial_md = format!("# {slug}\n\n");
+        return render_editor_page(&state, &session, &slug, &initial_md, false, None);
+    };
+    let Ok(markdown) = fs::read_to_string(&md_path) else {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "読み込みエラー",
+            "Markdown ファイルを読み込めませんでした。",
+        );
+    };
+    render_editor_page(&state, &session, &slug, &markdown, false, None)
+}
+
+/// `POST /_admin/save` — Markdown ページをアトミックに保存する（Kukiki の `[...]` バグの無い素直な保存）。
+pub async fn post_save_page(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Form(form): Form<SavePageForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::FORBIDDEN,
+            "CSRF エラー",
+            "不正なリクエスト（CSRF トークン不一致）です。",
+        );
+    }
+
+    let is_new = form.is_new.as_deref() == Some("1");
+    let Some(slug) = normalize_writable_slug(&form.slug) else {
+        return render_editor_page(
+            &state,
+            &session,
+            &form.slug,
+            &form.markdown,
+            is_new,
+            Some("ページパスに使えない文字または予約名が含まれています。"),
+        );
+    };
+
+    // 既存ファイルのパス（`dev/index.md` 等）があればそこへ上書きし、無ければ `{slug}.md` へ保存。
+    let target_path = resolve_content_file(&state.content_dir, &slug)
+        .unwrap_or_else(|| state.content_dir.join(format!("{slug}.md")));
+
+    if is_new && target_path.exists() {
+        return render_editor_page(
+            &state,
+            &session,
+            &slug,
+            &form.markdown,
+            true,
+            Some("同じ名前のページがすでに存在します。既存の編集画面から更新してください。"),
+        );
+    }
+
+    // ブラウザの `<textarea>` が送る `\r\n` を `\n` に統一し、末尾に改行が 1 つある綺麗な Markdown に整える。
+    let normalized_md = normalize_markdown_newlines(&form.markdown);
+
+    if let Err(err) = write_atomic(&target_path, normalized_md.as_bytes()) {
+        return render_editor_page(
+            &state,
+            &session,
+            &slug,
+            &form.markdown,
+            is_new,
+            Some(&format!("保存に失敗しました: {err}")),
+        );
+    }
+
+    // `menu` は単独ページでも読めるが、トップへ戻るのが自然。通常ページは保存先 URL へリダイレクト。
+    let dest = if slug == "menu" {
+        "/".to_string()
+    } else {
+        slug_to_url(&slug)
+    };
+    Redirect::to(&dest).into_response()
+}
+
+/// `POST /_admin/delete` — 指定ページを削除する（`index` と `menu` は誤削除防止のため保護）。
+pub async fn post_delete_page(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Form(form): Form<DeletePageForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::FORBIDDEN,
+            "CSRF エラー",
+            "不正なリクエスト（CSRF トークン不一致）です。",
+        );
+    }
+
+    let Some(slug) = normalize_writable_slug(&form.slug) else {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::BAD_REQUEST,
+            "不正なリクエスト",
+            "指定されたページパスが無効です。",
+        );
+    };
+
+    if slug == "index" || slug == "menu" {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::BAD_REQUEST,
+            "削除不可",
+            "トップページとメニューは誤削除防止のため削除できません。",
+        );
+    }
+
+    let Some(target) = resolve_content_file(&state.content_dir, &slug) else {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::NOT_FOUND,
+            "見つかりません",
+            "削除対象のページが存在しません。",
+        );
+    };
+
+    if let Err(err) = fs::remove_file(&target) {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "削除失敗",
+            &format!("ファイルを削除できませんでした: {err}"),
+        );
+    }
+
+    // 空になったサブディレクトリは掃除しておく（`content_dir` 自体は絶対に消さない）。
+    cleanup_empty_parents(target.parent(), &state.content_dir);
+    Redirect::to("/pagelist.html").into_response()
+}
+
+fn cleanup_empty_parents(mut dir: Option<&Path>, root: &Path) {
+    while let Some(current) = dir {
+        if current == root || !current.starts_with(root) {
+            break;
+        }
+        if fs::remove_dir(current).is_err() {
+            break;
+        }
+        dir = current.parent();
+    }
+}
+
+/// `GET /_admin/diary` — 簡易日記投稿フォーム（`content/diary/YYYY-MM-DD.md`）。
+pub async fn show_diary_form(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Query(query): Query<DiaryQuery>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+
+    let date = query
+        .date
+        .as_deref()
+        .filter(|d| is_valid_diary_date(d))
+        .map(ToString::to_string)
+        .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
+
+    let existing_md = fs::read_to_string(state.content_dir.join("diary").join(format!("{date}.md"))).ok();
+    let (title, body_text) = match existing_md {
+        Some(ref md) => split_diary_title_and_body(md, &date),
+        None => (format!("{date} の日記"), String::new()),
+    };
+
+    render_diary_html(&state, &session, StatusCode::OK, &date, &title, &body_text, None)
+}
+
+/// `POST /_admin/diary` — 日記エントリを `content/diary/YYYY-MM-DD.md` へアトミック保存する。
+pub async fn post_save_diary(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Form(form): Form<DiarySaveForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::FORBIDDEN,
+            "CSRF エラー",
+            "不正なリクエスト（CSRF トークン不一致）です。",
+        );
+    }
+
+    let date = form.date.trim();
+    if !is_valid_diary_date(date) {
+        return render_diary_html(
+            &state,
+            &session,
+            StatusCode::BAD_REQUEST,
+            date,
+            &form.title,
+            &form.body,
+            Some("日付は YYYY-MM-DD 形式で入力してください。"),
+        );
+    }
+
+    let clean_title = form.title.trim();
+    let heading = if clean_title.is_empty() {
+        date.to_string()
+    } else {
+        clean_title.to_string()
+    };
+    let clean_body = form.body.replace("\r\n", "\n");
+    let markdown = normalize_markdown_newlines(&format!("# {heading}\n\n{clean_body}"));
+
+    let target = state.content_dir.join("diary").join(format!("{date}.md"));
+    if let Err(err) = write_atomic(&target, markdown.as_bytes()) {
+        return render_diary_html(
+            &state,
+            &session,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            date,
+            &form.title,
+            &form.body,
+            Some(&format!("保存に失敗しました: {err}")),
+        );
+    }
+
+    Redirect::to(&format!("/diary/{date}.html")).into_response()
+}
+
+fn render_diary_html(
+    state: &AppState,
+    session: &AdminSession,
+    status: StatusCode,
+    date: &str,
+    title: &str,
+    body_text: &str,
+    error_msg: Option<&str>,
+) -> Response {
+    let mut html = String::from("<div class='entry'>\n<h2>簡易日記を書く</h2>\n");
+    if let Some(err) = error_msg {
+        html.push_str(&format!(
+            "<div class='notice error'>{}</div>\n",
+            escape_html(err)
+        ));
+    }
+    html.push_str(&format!(
+        "<form class='cms-form' method='post' action='/_admin/diary'>\n\
+         <input type='hidden' name='csrf_token' value='{}'>\n\
+         <p><label for='date'>日付 (YYYY-MM-DD):</label><br>\n\
+         <input id='date' name='date' type='date' value='{}' required></p>\n\
+         <p><label for='title'>タイトル:</label><br>\n\
+         <input id='title' name='title' type='text' size='48' value='{}'></p>\n\
+         <p><label for='body'>本文 (Markdown):</label><br>\n\
+         <textarea id='body' name='body' class='editor'>{}</textarea></p>\n\
+         <p><input type='submit' value='日記を保存する'></p>\n\
+         </form>\n\
+         <p><a href='/diary/'>日記一覧を見る</a></p>\n\
+         </div>\n",
+        escape_html(&session.csrf_token),
+        escape_html(date),
+        escape_html(title),
+        escape_html(body_text),
+    ));
+
+    render_layout(
+        state,
+        LayoutPage {
+            page_title: "簡易日記を書く",
+            content_html: &html,
+            show_breadcrumbs: true,
+            status,
+            session: Some(session),
+            edit_slug: None,
+        },
+    )
+}
+
+/// `YYYY-MM-DD` 形式の妥当な日付文字列かどうかを確認する。
+pub fn is_valid_diary_date(s: &str) -> bool {
+    chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").is_ok()
+}
+
+fn split_diary_title_and_body(markdown: &str, fallback_date: &str) -> (String, String) {
+    let normalized = markdown.replace("\r\n", "\n");
+    let mut lines = normalized.lines();
+    if let Some(first) = lines.next()
+        && let Some(title) = first.trim().strip_prefix("# ")
+    {
+        let rest: Vec<&str> = lines.collect();
+        let body = rest.join("\n").trim_start_matches('\n').to_string();
+        return (title.trim().to_string(), body);
+    }
+    (format!("{fallback_date} の日記"), normalized)
+}
+
+fn normalize_markdown_newlines(raw: &str) -> String {
+    let lf = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed_end = lf.trim_end_matches('\n');
+    if trimmed_end.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed_end}\n")
+    }
+}

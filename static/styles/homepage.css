@@ -258,6 +258,61 @@ div.right {
 	text-align: right;
 }
 
+/* 管理画面・編集フォーム・通知枠（2000年代風シンプル枠線） */
+div.notice {
+	border: 1px solid #44a;
+	background-color: #eef;
+	padding: 0.4em 0.8em;
+	margin: 0.5em 0 0.8em;
+}
+div.notice.error {
+	border-color: #a44;
+	background-color: #fee;
+	color: #600;
+}
+form.cms-form p {
+	margin: 0.5em 0.8em;
+}
+form.cms-form label {
+	font-weight: bold;
+}
+form.cms-form input[type="text"],
+form.cms-form input[type="password"],
+form.cms-form input[type="date"],
+form.cms-form textarea {
+	border: 1px solid #99d;
+	background-color: #fff;
+	color: #002;
+	padding: 3px 5px;
+	font-size: 0.95em;
+}
+form.cms-form textarea.editor {
+	width: 100%;
+	box-sizing: border-box;
+	min-height: 20em;
+	font-family: monospace;
+	line-height: 1.4;
+}
+form.cms-form input[type="submit"],
+form.cms-form button,
+button.link-btn {
+	border: 1px solid #44a;
+	background-color: #eef;
+	color: #002;
+	padding: 1px 8px;
+	font-size: 0.9em;
+	font-weight: bold;
+	cursor: pointer;
+}
+form.cms-form input[type="submit"]:hover,
+form.cms-form button:hover,
+button.link-btn:hover {
+	background-color: #dde;
+}
+form.inline-form {
+	display: inline;
+}
+
 /* フッター */
 div.credit {
 	margin-top: 2em;

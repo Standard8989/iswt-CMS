@@ -20,6 +20,24 @@
 <h1 class="site-title"><a href="/">{{ site_title }}</a></h1>
 <div class="subtitle">{{ site_comment }}</div>
 
+{# 管理者ログイン時だけ表示する管理バー（`div.menu` は既存 CSS をそのまま活用） #}
+{% if is_logged_in %}
+<div class="menu">
+	<strong>管理中</strong> |
+	{% if edit_url %}
+	<a href="{{ edit_url }}">このページを編集</a> |
+	{% endif %}
+	<a href="/_admin/new">新規ページ</a> |
+	<a href="/_admin/diary">日記を書く</a> |
+	<a href="/_admin/edit/menu">メニュー編集</a> |
+	<a href="/_admin/files">ファイル管理</a> |
+	<form class="inline-form" method="post" action="/_admin/logout">
+		<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+		<button type="submit" class="link-btn">ログアウト</button>
+	</form>
+</div>
+{% endif %}
+
 <div class="cwrap">
 	<div class="cleft">
 		{# `| safe` フィルタは自動 HTML エスケープを無効化する。
@@ -50,7 +68,7 @@
 </div>
 
 <div class="credit">
-	<a href="/">{{ author }}</a> (powered by iswt-CMS)
+	<a href="/">{{ author }}</a> (powered by iswt-CMS){% if not is_logged_in %} | <a href="/_admin/login">管理</a>{% endif %}
 </div>
 
 </body>

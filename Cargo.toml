@@ -5,14 +5,30 @@ edition = "2024"
 description = "Lightweight personal homepage, Wiki, and future BBS CMS in Rust"
 
 [dependencies]
-# Web フレームワーク（ルーティング、リクエスト抽出、レスポンス生成）
-axum = "0.8"
+# Argon2id による安全なパスワードハッシュ化・検証（Phase 2 管理ログイン用）
+argon2 = "0.6"
+# Web フレームワーク（ルーティング、リクエスト抽出、レスポンス生成、multipart でファイル添付対応）
+axum = { version = "0.8", features = ["multipart"] }
+# ローカル日付 (YYYY-MM-DD) の取得用（マルチスレッドの Tokio 上でも安全に動作）
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# OS の暗号学的乱数生成器（CSRF トークン生成用）
+getrandom = "0.4"
+# バイト列と 16 進数文字列の変換（Cookie 署名鍵やトークン表現用）
+hex = "0.4"
 # Jinja2 互換の軽量テンプレートエンジン（HTML の枠組みに記事や一覧を差し込む）
 minijinja = "3"
 # CommonMark 準拠の Markdown パーサ（.md を HTML 文字列へ変換）
 pulldown-cmark = "0.13"
+# フォーム入力や JSON 設定ファイルを Rust 構造体へ自動変換（シリアライズ／デシリアライズ）
+serde = { version = "1", features = ["derive"] }
+# `data/admin.json` の読み書き用 JSON パーサ
+serde_json = "1"
+# アトミックなファイル書き込み（一時ファイル作成→rename）およびテスト用一時ディレクトリ
+tempfile = "3"
 # Rust 標準には無い非同期ランタイム（#[tokio::main]・非同期 TCP 待ち受け等を有効化）
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+# 署名付き・HttpOnly・Secure な Cookie 管理ミドルウェア
+tower-cookies = { version = "0.11", features = ["signed"] }
 # Tower 規格の HTTP ミドルウェア/サービス集（fs 機能で静的ファイル配信 ServeDir を利用）
 tower-http = { version = "0.7", features = ["fs"] }
 
@@ -22,5 +38,3 @@ tower-http = { version = "0.7", features = ["fs"] }
 tower = { version = "0.5", features = ["util"] }
 # HTTP レスポンスのボディ（ストリーム）をバイト列に読み切るため
 http-body-util = "0.1"
-# テストごとに独立した一時フォルダを作り、終わったら自動削除するため
-tempfile = "3"
