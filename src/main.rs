@@ -51,6 +51,7 @@ struct AppState {
     author: String,
     content_dir: PathBuf,
     template_path: PathBuf,
+    styles_dir: PathBuf,
 }
 
 /// 左ペイン「最近の更新」や右ペイン「ページ一覧」で使うページ要約情報。
@@ -85,23 +86,12 @@ async fn main() {
         author: "standard".to_string(),
         content_dir: PathBuf::from("content"),
         template_path: PathBuf::from("templates/layout.html"),
+        styles_dir: PathBuf::from("static/styles"),
     });
 
-    // Axum のルーティング定義（C# の Fluent API みたいなメソッドチェーン）。
-    // 固定パス（`/` や `/pagelist`）がワイルドカード `/{*path}` より優先してマッチする。
-    let app = Router::new()
-        // `get(ハンドラ関数)` で GET リクエストを紐付ける。
-        .route("/", get(show_index))
-        .route("/pagelist", get(show_pagelist))
-        .route("/pagelist.html", get(show_pagelist))
-        // Axum 0.8 以降のワイルドカード構文 `{*path}`（0.7 以前は `/*path` だった）。
-        // `/` に続く任意の階層（例: `dev/note.html`）を丸ごとキャプチャする。
-        .route("/{*path}", get(show_page))
-        // `nest_service`: `/styles/...` 以下の配信を `tower_http` の `ServeDir` に丸ごと委譲する。
-        // `ServeDir` はディレクトリトラバーサル防止や Content-Type 判定を自動で行う。
-        .nest_service("/styles", ServeDir::new("static/styles"))
-        // すべてのハンドラから `State<Arc<AppState>>` として参照できるよう状態を紐付ける。
-        .with_state(state);
+    // ルーティング組み立てを `build_app()` に切り出しておくことで、
+    // 本番起動だけでなくテストコードからも同じ `Router` を直接テストできる。
+    let app = build_app(state);
 
     // `::` は静的関数（関連関数）の呼び出し。IPv4 (127.0.0.1) とポート番号の組からアドレスを作る。
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -116,6 +106,28 @@ async fn main() {
     axum::serve(listener, app)
         .await
         .expect("server error");
+}
+
+/// 共有状態 `AppState` を受け取って Axum の `Router`（URL 振り分け表）を組み立てる。
+///
+/// テスト時は本番の TCP ポートを開かず、この `Router` に直接リクエストを流し込むことで
+/// 実際の Web リクエストと全く同じルーティング・HTML 描画・404 判定を自動検証できる。
+fn build_app(state: Arc<AppState>) -> Router {
+    // Axum のルーティング定義（C# の Fluent API みたいなメソッドチェーン）。
+    // 固定パス（`/` や `/pagelist`）がワイルドカード `/{*path}` より優先してマッチする。
+    Router::new()
+        // `get(ハンドラ関数)` で GET リクエストを紐付ける。
+        .route("/", get(show_index))
+        .route("/pagelist", get(show_pagelist))
+        .route("/pagelist.html", get(show_pagelist))
+        // Axum 0.8 以降のワイルドカード構文 `{*path}`（0.7 以前は `/*path` だった）。
+        // `/` に続く任意の階層（例: `dev/note.html`）を丸ごとキャプチャする。
+        .route("/{*path}", get(show_page))
+        // `nest_service`: `/styles/...` 以下の配信を `tower_http` の `ServeDir` に丸ごと委譲する。
+        // `ServeDir` はディレクトリトラバーサル防止や Content-Type 判定を自動で行う。
+        .nest_service("/styles", ServeDir::new(&state.styles_dir))
+        // すべてのハンドラから `State<Arc<AppState>>` として参照できるよう状態を紐付ける。
+        .with_state(state)
 }
 
 /// トップページ (`GET /`) 用ハンドラ。
@@ -450,5 +462,100 @@ mod tests {
         let html = render_markdown("# 見出し\n\n- [GitHub](https://github.com/)\n");
         assert!(html.contains("<h1>見出し</h1>"));
         assert!(html.contains("href=\"https://github.com/\""));
+    }
+
+    // ------------------------------------------------------------------
+    // ここから下は HTTP ルーティング全体の自動テスト（`#[tokio::test]`）。
+    // TCP ポートを実際に開く代わりに `tower::ServiceExt::oneshot()` を使って
+    // メモリ上で `Router` に直接 HTTP リクエストを渡し、レスポンスを検証する。
+    // ------------------------------------------------------------------
+
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    /// テスト用の一時フォルダ（`content/`, `templates/layout.html`, `static/styles/`）を作り、
+    /// `Router` と `TempDir` の組を返すヘルパー。`TempDir` がドロップされるとフォルダは自動消去される。
+    fn setup_test_app() -> (Router, TempDir) {
+        let dir = TempDir::new().expect("create temp dir");
+        let root = dir.path();
+
+        let content_dir = root.join("content");
+        let dev_dir = content_dir.join("dev");
+        let templates_dir = root.join("templates");
+        let styles_dir = root.join("static/styles");
+        fs::create_dir_all(&dev_dir).unwrap();
+        fs::create_dir_all(&templates_dir).unwrap();
+        fs::create_dir_all(&styles_dir).unwrap();
+
+        fs::write(content_dir.join("index.md"), "# トップページ\n\nこんにちは。\n").unwrap();
+        fs::write(content_dir.join("about.md"), "# このサイトについて\n\n紹介文。\n").unwrap();
+        fs::write(dev_dir.join("index.md"), "# 開発メモ\n\n中身。\n").unwrap();
+        fs::write(content_dir.join("menu.md"), "### メニュー\n\n- [Top](/)\n").unwrap();
+        fs::write(styles_dir.join("homepage.css"), "body { color: #002; }\n").unwrap();
+        // 本番の layout.html をそのままコピーしてテストする（テンプレート構文ミスも同時に検出できる）
+        fs::copy("templates/layout.html", templates_dir.join("layout.html")).unwrap();
+
+        let state = Arc::new(AppState {
+            site_title: "Standard".to_string(),
+            site_comment: "Test site".to_string(),
+            author: "standard".to_string(),
+            content_dir,
+            template_path: templates_dir.join("layout.html"),
+            styles_dir,
+        });
+
+        (build_app(state), dir)
+    }
+
+    /// `app` に 1 リクエストだけ流して「ステータスコード」と「ボディ文字列」を取り出す共通関数。
+    async fn send_get(app: &Router, uri: &str) -> (StatusCode, String) {
+        // `Router` は `.clone()` しても中身は軽量（内部で `Arc` 共有されている）なので毎回クローンして渡す。
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn http_routes_serve_pages_styles_and_block_traversal() {
+        let (app, _guard) = setup_test_app();
+
+        // 1. トップページ (`GET /`)
+        let (status, html) = send_get(&app, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("<title>トップページ - Standard</title>"));
+        assert!(html.contains("こんにちは。"));
+        // テンプレートコメントが HTML に漏れ出ていないか確認
+        assert!(!html.contains("このカッコ形式"));
+
+        // 2. `.html` 付き個別ページ & サブディレクトリ末尾 `/`
+        let (status, html) = send_get(&app, "/about.html").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("このサイトについて"));
+
+        let (status, html) = send_get(&app, "/dev/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("開発メモ"));
+
+        // 3. ページ一覧（`menu.md` は除外される）
+        let (status, html) = send_get(&app, "/pagelist.html").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("/about.html"));
+        assert!(!html.contains("menu.md"));
+
+        // 4. CSS 静的配信 (`ServeDir`)
+        let (status, css) = send_get(&app, "/styles/homepage.css").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(css.contains("color: #002"));
+
+        // 5. 存在しないページ & パストラバーサル攻撃は 404 になる
+        let (status, _) = send_get(&app, "/missing.html").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = send_get(&app, "/../Cargo.toml").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

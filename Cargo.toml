@@ -15,3 +15,12 @@ pulldown-cmark = "0.13"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
 # Tower 規格の HTTP ミドルウェア/サービス集（fs 機能で静的ファイル配信 ServeDir を利用）
 tower-http = { version = "0.7", features = ["fs"] }
+
+[dev-dependencies]
+# `cargo test` 時だけ使われるテスト用ライブラリ（本番バイナリには含まれない）
+# Router へ仮想リクエストを 1 回だけ直接流す `oneshot()` 用
+tower = { version = "0.5", features = ["util"] }
+# HTTP レスポンスのボディ（ストリーム）をバイト列に読み切るため
+http-body-util = "0.1"
+# テストごとに独立した一時フォルダを作り、終わったら自動削除するため
+tempfile = "3"
