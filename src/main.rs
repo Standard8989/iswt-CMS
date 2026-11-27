@@ -1,11 +1,21 @@
 //! `iswt-CMS` Web サーバー本体（Phase 1: 静的 Markdown 配信・3ペインレイアウト）。
 //!
-//! 全体は主に次の 5 つの外部クレート（ライブラリ）を組み合わせて動いている:
+//! ## 使っている主な外部クレート（ライブラリ）
 //! - `tokio`: 非同期 I/O ランタイム（C# の Task ランタイムをマクロで用意するイメージ）
 //! - `axum`: HTTP ルーティング、リクエスト抽出（Extractor）、レスポンス生成
 //! - `tower-http`: `ServeDir` による静的ファイル（CSS など）配信
 //! - `pulldown-cmark`: Markdown 文字列 → HTML 文字列への変換
 //! - `minijinja`: `templates/layout.html` へのデータ差し込み
+//!
+//! ## C/C++ / C# 経験者向けの Rust 構文早見メモ
+//! - `String` と `&str`: `String` は所有権ありの可変文字列（`std::string`）、`&str` は借用ビュー（`std::string_view` / `ReadOnlySpan<char>`）。
+//!   `PathBuf` と `&Path` も同じ関係（`std::filesystem::path` とその参照）。
+//! - `Option<T>` と `Result<T, E>`: Rust には `null` も例外 `try/catch` も無い。
+//!   代わりに「有(`Some`) / 無(`None`)」「成功(`Ok`) / 失敗(`Err`)」を戻り値の型で受け渡しする。
+//! - 変数は基本イミュータブル（`const` 相当）。書き換える変数だけ `let mut` を付ける。型は `変数: 型` と後ろに書く。
+//! - `&変数` は所有権を移動（move）させず「読み取り専用で貸す（借用）」記号（`const T&` 相当）。
+//! - ブロック `{ ... }` の最後の行にセミコロン `;` を書かないと、それがそのまま戻り値（`return ...;`）になる。
+//! - `名前!(...)` の `!` はマクロ（コンパイル時に展開）。`#[...]` は C# の `[Attribute]` 相当。
 
 use std::{
     fs,
@@ -19,7 +29,7 @@ use std::{
 
 use axum::{
     Router,
-    // `std::path::Path` と名前が衝突するため、`axum::extract::Path` は `AxumPath` に改名して import。
+    // `std::path::Path` と名前が衝突するため、`axum::extract::Path` は `AxumPath` に改名（`as`）して import。
     extract::{Path as AxumPath, State},
     http::StatusCode,
     response::{Html, IntoResponse, Response},
@@ -30,8 +40,10 @@ use pulldown_cmark::{Options, Parser, html};
 use tower_http::services::ServeDir;
 
 /// アプリケーション全体で共有する読み取り専用の設定・状態。
-/// `#[derive(Clone)]` は複製トレイトの自動生成だが、`Arc<AppState>` で包んで使う場合、
-/// リクエストごとの複製はポインタの参照カウント加算だけで済み、中の `String` 等はコピーされない。
+/// - 構造体の中に長期保存する文字列は所有権を持つ `String` / `PathBuf` にする。
+/// - `#[derive(Clone)]`: 複製（`.clone()`）機能を自動生成する属性。
+///   `Arc<AppState>` で包んで使う場合、リクエストごとの `.clone()` は参照カウントを +1 するだけで、
+///   中の `String` 等はコピーされない。
 #[derive(Clone)]
 struct AppState {
     site_title: String,
@@ -42,6 +54,7 @@ struct AppState {
 }
 
 /// 左ペイン「最近の更新」や右ペイン「ページ一覧」で使うページ要約情報。
+/// `Debug` を derive しておくと `println!("{:?}", summary)` で中身をデバッグ表示できる。
 #[derive(Clone, Debug)]
 struct PageSummary {
     url: String,
@@ -54,13 +67,18 @@ struct PageSummary {
 #[tokio::main]
 async fn main() {
     // 環境変数 `PORT` を読み、未設定や数値変換失敗時は既定値 3000 を使う。
-    // `Result`/`Option` を `.ok()`・`.and_then()`・`.unwrap_or()` で連鎖処理する Rust の定石。
+    // `u16` は符号なし 16bit 整数（`ushort` / `uint16_t`）。
+    // 1. `env::var("PORT")` -> `Result<String, _>`（環境変数があるか）
+    // 2. `.ok()` -> `Option<String>`（エラー詳細を捨てて Some/None に変換）
+    // 3. `.and_then(|v| v.parse().ok())` -> 中身 `v` があれば `u16` へパース（左辺 `: u16` から型推論される）
+    // 4. `.unwrap_or(3000)` -> `None` なら 3000 を採用
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3000);
 
-    // サイト設定とディレクトリパスを `Arc` で包んでスレッド間共有できるようにする。
+    // 文字列リテラル `"..."` は読み取り専用スライス（`&str`）なので、`.to_string()` や `PathBuf::from()` で
+    // 所有権のある `String` / `PathBuf` に変換してから構造体に詰める。それを `Arc::new(...)` で共有ポインタ化する。
     let state = Arc::new(AppState {
         site_title: "Standard".to_string(),
         site_comment: "Standard's homepage".to_string(),
@@ -69,7 +87,8 @@ async fn main() {
         template_path: PathBuf::from("templates/layout.html"),
     });
 
-    // Axum のルーティング定義。固定パスがワイルドカード `/{*path}` より優先して評価される。
+    // Axum のルーティング定義（C# の Fluent API みたいなメソッドチェーン）。
+    // 固定パス（`/` や `/pagelist`）がワイルドカード `/{*path}` より優先してマッチする。
     let app = Router::new()
         // `get(ハンドラ関数)` で GET リクエストを紐付ける。
         .route("/", get(show_index))
@@ -84,10 +103,13 @@ async fn main() {
         // すべてのハンドラから `State<Arc<AppState>>` として参照できるよう状態を紐付ける。
         .with_state(state);
 
+    // `::` は静的関数（関連関数）の呼び出し。IPv4 (127.0.0.1) とポート番号の組からアドレスを作る。
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    // `!` 付きはマクロ。`{addr}` は C# の `$"... {addr}"` と同じく変数の埋め込み。
     println!("iswt-CMS listening on http://{addr}/");
 
     // Tokio の非同期 TCP リスナーでポートを開き、Axum サーバーを起動して待ち受ける。
+    // Rust の `.await` は C# の `await ...` と同じ意味で後ろに繋ぐ。`.expect()` は失敗時に即終了する指定。
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind TCP listener");
@@ -98,10 +120,12 @@ async fn main() {
 
 /// トップページ (`GET /`) 用ハンドラ。
 ///
-/// Axum の「Extractor（抽出器）」機能により、引数に `State(state): State<Arc<AppState>>` と
-/// 書くだけで、`with_state` に登録した `Arc<AppState>` が自動的に取り出されて渡される。
-/// 戻り値 `Response` は HTTP ステータス・ヘッダ・ボディをまとめた統一レスポンス型。
+/// - 引数 `State(state): State<Arc<AppState>>` は「パターン分解」:
+///   Axum の Extractor が用意した `State(...)` の皮を剥いて、中の `Arc<AppState>` を `state` に受け取る。
+/// - 戻り値 `-> Response`: HTTP ステータス・ヘッダ・ボディをまとめた統一レスポンス型。
 async fn show_index(State(state): State<Arc<AppState>>) -> Response {
+    // `&state` で `Arc<AppState>` を貸すと、関数側の引数 `&AppState` に自動変換（Deref）される。
+    // 行末に `;` が無いので、この式の評価結果がそのまま関数の戻り値（`return ...;`）になる。
     render_markdown_page(&state, "index", false).await
 }
 
@@ -114,7 +138,8 @@ async fn show_page(
     State(state): State<Arc<AppState>>,
     AxumPath(raw_path): AxumPath<String>,
 ) -> Response {
-    // `let Some(x) = ... else { return ...; }` は値が無い場合に即早期リターンする Rust の構文。
+    // `let Some(変数) = 式 else { 早期リターン };` は、`None` だったとき即帰るガード節。
+    // `Some` なら `slug` がそのまま下の行で使える（C# の out 変数＋早期 return に近い）。
     let Some(slug) = normalize_slug(&raw_path) else {
         return render_not_found(&state, &raw_path).await;
     };
@@ -124,7 +149,9 @@ async fn show_page(
 /// ページ一覧 (`GET /pagelist`, `GET /pagelist.html`) 用ハンドラ。
 async fn show_pagelist(State(state): State<Arc<AppState>>) -> Response {
     let pages = collect_pages(&state.content_dir);
+    // 後から `.push_str()` で追記するため `mut`（可変）にする。
     let mut body = String::from("<h1>ページ一覧</h1>\n<ul>\n");
+    // `&pages` を回すことで `pages` 本体の所有権を奪わずに各要素を読み取り参照で借りる。
     for page in &pages {
         // タイトルや URL に `<` や `"` 等が含まれていても崩れないよう HTML エスケープする。
         body.push_str(&format!(
@@ -148,11 +175,14 @@ async fn render_markdown_page(
         return render_not_found(state, slug).await;
     };
 
+    // `Result` 版の `let Ok(変数) = 式 else { ... };`。読み込みエラー（`Err`）なら HTTP 500 で抜ける。
     let Ok(markdown) = fs::read_to_string(&md_path) else {
-        // `(StatusCode, &str)` のタプルは `IntoResponse` を実装しており、そのまま HTTP 500 応答になる。
+        // `(StatusCode, &str)` のタプルは `IntoResponse` トレイトを実装しており、
+        // `.into_response()` を呼ぶだけでちゃんとした HTTP 500 レスポンスに変換される。
         return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read page").into_response();
     };
 
+    // `# タイトル` が見つからなければ（`None` なら）、`|| ...`（引数なしクロージャ）を実行して `slug` をタイトルにする。
     let page_title = extract_title(&markdown).unwrap_or_else(|| slug.to_string());
     let content_html = render_markdown(&markdown);
     render_layout(state, &page_title, &content_html, show_breadcrumbs, StatusCode::OK)
@@ -180,14 +210,16 @@ fn render_layout(
         return (StatusCode::INTERNAL_SERVER_ERROR, "Missing layout.html").into_response();
     };
 
-    // 左ペイン用の `content/menu.md` を HTML 化（ファイルが無くても空文字で継続）。
+    // 左ペイン用の `content/menu.md` を HTML 化（`.map()` は成功時だけ変換、`.unwrap_or_default()` で失敗時は空文字列 `""`）。
     let menu_html = fs::read_to_string(state.content_dir.join("menu.md"))
         .map(|s| render_markdown(&s))
         .unwrap_or_default();
 
     // `minijinja` へ渡すデータ（`Value`）を組み立てる。
-    // `context!(キー => 値)` マクロを使うと、構造体にシリアライズ用マクロを付けなくても
-    // その場でテンプレート変数の辞書を作れる（`|p|` は Rust のクロージャ／ラムダ式）。
+    // - `|p: &PageSummary| ...` はクロージャ（C# の `p => ...`）。
+    // - `context!(キー => 値)` マクロで、構造体にシリアライズ用属性を付けずにテンプレート用の辞書を作れる。
+    // - `.iter().take(10).map(...).collect()` は C# の LINQ `.Take(10).Select(...).ToList()` 相当。
+    //   `Vec<Value>`（C++ の `std::vector` / C# の `List<Value>`）へ集約している。
     let all_pages = collect_pages(&state.content_dir);
     let to_ctx = |p: &PageSummary| context!(url => p.url.as_str(), title => p.title.as_str());
     let recent_ctx: Vec<Value> = all_pages.iter().take(10).map(to_ctx).collect();
@@ -215,6 +247,8 @@ fn render_layout(
         all_pages => all_ctx,
     ));
 
+    // `match` は Rust のパターンマッチ分岐（C# の `switch` 式に近く、全ケース網羅が必須）。
+    // どちらの分岐も `;` 無しなので、そのままこの関数の戻り値になる。
     match rendered {
         // `(StatusCode, Html<String>).into_response()` により、指定ステータスコードかつ
         // `Content-Type: text/html; charset=utf-8` 付きのレスポンスへ自動変換される。
@@ -229,6 +263,7 @@ fn render_layout(
 
 /// リクエストパスを安全なコンテンツスラッグへ正規化し、パストラバーサル等を遮断する。
 ///
+/// 戻り値 `Option<String>`: 正常なら `Some("...")`、危険・不正なパスなら `None`。
 /// 例: `"about.html"` -> `Some("about")`, `"dev/"` -> `Some("dev/index")`, `"../etc"` -> `None`
 fn normalize_slug(raw: &str) -> Option<String> {
     let trimmed = raw.trim_start_matches('/');
@@ -242,6 +277,7 @@ fn normalize_slug(raw: &str) -> Option<String> {
         .strip_suffix(".html")
         .unwrap_or_else(|| trimmed.trim_end_matches('/'));
 
+    // `Vec::new()` で空の可変配列（`std::vector` 相当）を作る。型は下の `parts.push(seg)` から `Vec<&str>` と推論される。
     let mut parts = Vec::new();
     for seg in without_suffix.split('/') {
         // 空セグメント（`a//b`）、相対参照（`.` / `..`）、ドット始まり隠しファイル（`.env` 等）を拒否。
@@ -282,6 +318,7 @@ fn collect_pages(content_dir: &Path) -> Vec<PageSummary> {
     let mut out = Vec::new();
     collect_pages_recursive(content_dir, content_dir, &mut out);
     // `b` と `a` を逆にして `cmp` することで降順（新しい順）になる。
+    // `.then_with(...)` は比較結果が同じ（`Equal`）だった時の第 2 ソートキー指定。
     out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.url.cmp(&b.url)));
     out
 }
@@ -291,6 +328,7 @@ fn collect_pages_recursive(root: &Path, dir: &Path, out: &mut Vec<PageSummary>) 
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    // `entries` の各要素は `Result<DirEntry, Error>`。`.flatten()` でエラー項目を飛ばして成功分だけループする。
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
@@ -314,6 +352,8 @@ fn collect_pages_recursive(root: &Path, dir: &Path, out: &mut Vec<PageSummary>) 
         };
         let rel_no_ext = rel.with_extension("");
         let slug = rel_no_ext.to_string_lossy().replace('\\', "/");
+        // `if ... { 値 } else if let Some(x) = ... { 値 } else { 値 }` は Rust ではそのまま式として値を返せる。
+        // `if let Some(prefix) = ...` は「`Some` に一致した時だけ `prefix` を使ってこの分岐を実行」する構文。
         let url = if slug == "index" {
             "/".to_string()
         } else if let Some(prefix) = slug.strip_suffix("/index") {
@@ -376,6 +416,7 @@ fn render_markdown(markdown: &str) -> String {
 fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        // `match` の `_` は C/C++/C# の `default:` に相当（文字は全通り書けないので残り全部を拾う）。
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
