@@ -231,8 +231,8 @@ fn markdown_widgets_expand_recent_pagelist_and_moecounter_safely() {
     assert!(html.contains("<a href=\"/\">トップ</a>"));
     assert_eq!(html.matches("/about.html").count(), 1);
     assert!(html.contains("<a href=\"/about.html\">自己紹介</a>"));
-    // `moecounter` は rule34 テーマの img を生成し、不正文字入りは img に展開されず生文字として残る
-    assert!(html.contains("src=\"https://count.getloli.com/@my-site?theme=rule34\""));
+    // `moecounter` は rule34 テーマ＋darkmode=0 の img を生成し、不正文字入りは img に展開されず生文字として残る
+    assert!(html.contains("src=\"https://count.getloli.com/@my-site?theme=rule34&amp;darkmode=0\""));
     assert_eq!(html.matches("<img").count(), 1);
     assert!(html.contains("{{moecounter:bad"));
     // コードブロック内の `{{recent}}` / `{{moecounter}}` は展開されない
@@ -643,7 +643,7 @@ async fn left_and_right_panes_can_be_edited_and_place_widgets_via_markdown() {
     assert_eq!(status, StatusCode::OK);
     assert!(home_html.contains("<h3>左メニュー改</h3>"));
     assert!(home_html.contains("<h3>右側カスタム</h3>"));
-    assert!(home_html.contains("https://count.getloli.com/@test-site?theme=rule34"));
+    assert!(home_html.contains("https://count.getloli.com/@test-site?theme=rule34&amp;darkmode=0"));
 
     let (status, list_html) = send_get(&app, "/pagelist.html", None).await;
     assert_eq!(status, StatusCode::OK);

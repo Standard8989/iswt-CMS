@@ -249,8 +249,9 @@ fn try_render_widget_line(trimmed: &str, pages: &[PageSummary]) -> Option<String
             if !is_safe_counter_token(name) || !is_safe_counter_token(theme) {
                 return None;
             }
+            // `iswt-CMS` は白背景 (`#fff`) 固定のため、OS がダークモードでも自動減光しないよう `darkmode=0` を明示する。
             Some(format!(
-                "<div class=\"counter\"><img src=\"https://count.getloli.com/@{}?theme={}\" alt=\"アクセスカウンター\"></div>\n",
+                "<div class=\"counter\"><img src=\"https://count.getloli.com/@{}?theme={}&amp;darkmode=0\" alt=\"アクセスカウンター\"></div>\n",
                 escape_html(name),
                 escape_html(theme)
             ))
