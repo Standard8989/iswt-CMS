@@ -14,12 +14,16 @@ Kukiki-（Perl CGI）から移行するために作成中の、Rust 製軽量 CM
 - `templates/layout.html` — 3ペイン HTML テンプレート（`minijinja`）
 - `static/styles/homepage.css` — 2000年代 `binzume.net` 準拠のレトロ 3ペイン CSS
 - `static/data/` — アップロード画像・添付ファイル保存先（`.gitignore` 対象）
-- `content/` — Markdown（`.md`）記事データ
+- `content/` — Markdown（`.md`）記事データ（`.gitignore` 対象。初期雛形は `content.example/`）
+- `content.example/` — 初回セットアップ用の記事・左右ペイン見本
 
-## 初期設定（管理者ログインを使う場合）
+## 初期設定（新規クローン・本番配置時）
 
 ```bash
-# data/admin.json (0600, .gitignore 対象) に Argon2id ハッシュと Cookie 署名鍵を生成
+# 1. 初回のみ記事雛形を content/ へコピー（既存 content/ がある場合は不要）
+cp -rn content.example content   # Windows PowerShell: Copy-Item -Recurse content.example content
+
+# 2. data/admin.json (0600, .gitignore 対象) に Argon2id ハッシュと Cookie 署名鍵を生成
 cargo run -- setup
 ```
 
