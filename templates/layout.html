@@ -1,0 +1,51 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN">
+<html lang="ja">
+<head>
+	<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<link rel="stylesheet" type="text/css" href="/styles/homepage.css">
+	<title>{{ page_title }} - {{ site_title }}</title>
+</head>
+<body>
+
+{% if show_breadcrumbs %}
+<div class="navi">
+	<a href="/">{{ site_title }}</a> / {{ page_title }}
+</div>
+{% endif %}
+
+<h1 class="site-title"><a href="/">{{ site_title }}</a></h1>
+<div class="subtitle">{{ site_comment }}</div>
+
+<div class="cwrap">
+	<div class="cleft">
+		{{ menu_html | safe }}
+
+		<h3>最近の更新</h3>
+		<div class="recent">
+			{% for page in recent_pages %}
+			<a href="{{ page.url }}">{{ page.title }}</a><br>
+			{% endfor %}
+		</div>
+	</div>
+
+	<div class="ccenter">
+		{{ content_html | safe }}
+	</div>
+
+	<div class="cright">
+		<h3>ページ一覧</h3>
+		<div class="recent">
+			{% for page in all_pages %}
+			<a href="{{ page.url }}">{{ page.title }}</a><br>
+			{% endfor %}
+		</div>
+	</div>
+</div>
+
+<div class="credit">
+	<a href="/">{{ author }}</a> (powered by iswt-CMS)
+</div>
+
+</body>
+</html>

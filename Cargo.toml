@@ -1,0 +1,12 @@
+[package]
+name = "iswt-cms"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight personal homepage, Wiki, and future BBS CMS in Rust"
+
+[dependencies]
+axum = "0.8"
+minijinja = "3"
+pulldown-cmark = "0.13"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tower-http = { version = "0.7", features = ["fs"] }

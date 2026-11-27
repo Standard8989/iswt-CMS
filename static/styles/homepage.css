@@ -1,0 +1,299 @@
+/* binzume.net (style.css / diary.css) ベースのシンプル3ペイン */
+
+body {
+	margin: 0.4em 1.2em;
+	background: #fff;
+	color: #002;
+	line-height: 1.45;
+}
+
+a {
+	text-decoration: none;
+	font-weight: bold;
+}
+a:link {
+	color: #00f;
+}
+a:visited {
+	color: #00a;
+}
+a:active {
+	color: #fa3;
+}
+a:hover {
+	text-decoration: underline;
+	color: #f00;
+}
+
+img {
+	border-width: 0;
+	max-width: 100%;
+	height: auto;
+}
+
+div.navi {
+	background-color: #e4eef4;
+	line-height: 1.4;
+	padding-left: 0.8em;
+	margin-bottom: 2px;
+	font-size: 0.9em;
+}
+
+h1.site-title {
+	background-color: #eef;
+	border: 1px solid #99d;
+	border-left-width: 6px;
+	font-size: 2.0em;
+	text-align: center;
+	line-height: 1.3;
+	margin: 0.2em 0 0.1em;
+	padding: 0.1em 0.5em;
+}
+h1.site-title a:link,
+h1.site-title a:visited {
+	color: #227;
+}
+h1.site-title a:hover {
+	color: #44a;
+	text-decoration: none;
+}
+
+div.subtitle {
+	text-align: right;
+	font-size: 0.85em;
+	color: #447;
+	margin: 0 0.3em 0.5em;
+}
+
+div.menu {
+	margin: 0.3em 0 0.6em;
+	padding: 2px 8px;
+	text-align: center;
+	font-size: 0.85em;
+	background-color: #eef;
+	border: 1px solid #99d;
+}
+
+/* 3ペイン構成 */
+div.cwrap {
+	display: flex;
+	align-items: flex-start;
+	margin-top: 0.4em;
+}
+
+div.cleft {
+	width: 11.5em;
+	flex-shrink: 0;
+	font-size: 0.9em;
+	padding-right: 0.8em;
+	border-right: 1px solid #cce;
+}
+
+div.ccenter {
+	flex: 1;
+	min-width: 0;
+	padding: 0 1.5em;
+}
+
+div.cright {
+	width: 14.5em;
+	flex-shrink: 0;
+	font-size: 0.9em;
+	padding-left: 0.8em;
+	border-left: 1px solid #cce;
+}
+
+/* 左右ペイン */
+div.cleft h3,
+div.cright h3 {
+	font-size: 1.05em;
+	margin: 0.5em 0 0.2em;
+	padding: 1px 0.5em;
+	background-color: #eef;
+	border-style: solid;
+	border-color: #99d;
+	border-width: 0 0 1px 0.5em;
+}
+
+div.cleft ul,
+div.cright ul {
+	margin: 0.2em 0 0.8em 1.2em;
+	padding: 0;
+}
+
+div.cleft li,
+div.cright li {
+	margin: 0.1em 0;
+}
+
+div.recent {
+	font-size: 0.9em;
+	line-height: 1.45;
+	margin: 0.2em 0 0.8em 0.2em;
+}
+
+div.module {
+	border: 1px solid #44a;
+	margin: 0.3em 0 0.8em;
+	padding: 0 0 0.3em;
+}
+
+div.module h3 {
+	font-size: 0.95em;
+	margin: 0 0 0.3em;
+	padding: 2px 4px;
+	background: #dde;
+	border: none;
+	text-align: center;
+}
+
+/* 中央メイン（Markdown の # をページタイトル、## / ### を見出しとして表示） */
+div.ccenter h1 {
+	font-size: 1.55em;
+	border-style: solid;
+	border-color: #99d;
+	border-width: 1px 0 1px 0.7em;
+	padding: 1px 0.5em;
+	line-height: 1.3;
+	margin: 0.4em 0 0.4em;
+}
+
+div.ccenter h2 {
+	font-size: 1.35em;
+	border-style: solid;
+	border-color: #99d;
+	border-width: 1px 0 1px 0.7em;
+	padding: 1px 0.5em;
+	line-height: 1.3;
+	margin: 0.7em 0 0.3em;
+}
+
+div.ccenter h1:first-child,
+div.ccenter h2:first-child {
+	margin-top: 0.2em;
+}
+
+div.ccenter h3 {
+	font-size: 1.12em;
+	border-style: solid;
+	border-color: #99d;
+	border-width: 0 0 1px 0.8em;
+	padding-left: 0.4em;
+	margin: 0.8em 0 0.3em;
+}
+
+div.ccenter h4 {
+	margin: 0.6em 0 0.2em;
+	text-decoration: underline;
+}
+
+div.ccenter p {
+	margin: 0.4em 0 0.7em;
+}
+
+div.ccenter ul,
+div.ccenter ol {
+	margin: 0.3em 0 0.7em 1.8em;
+	padding: 0;
+}
+
+div.ccenter pre {
+	margin: 0.5em 0.8em;
+	padding: 0.4em 0.6em;
+	background-color: #f8f8ff;
+	border: 1px solid #ccf;
+	line-height: 1.25;
+	overflow-x: auto;
+}
+
+div.ccenter blockquote {
+	margin: 0.5em 0.8em;
+	padding: 0.3em 0.8em;
+	border: 1px #88f dotted;
+	background-color: #fafaff;
+}
+
+div.ccenter table {
+	margin: 0.5em 0.8em;
+	border-collapse: collapse;
+}
+div.ccenter td,
+div.ccenter th {
+	border: 1px #88f solid;
+	padding: 2px 6px;
+}
+div.ccenter th {
+	background-color: #ced;
+}
+
+div.ccenter hr {
+	color: #88f;
+	background-color: #88f;
+	border: none;
+	height: 1px;
+}
+
+/* 日記・BBSエントリ用 */
+div.entry {
+	border: 1px solid #44a;
+	padding: 0 0 0.4em;
+	margin: 0.8em 0;
+}
+div.entry h2 {
+	background-color: #bbe;
+	border: none;
+	border-bottom: 1px solid #44a;
+	padding: 1px 0.6em;
+	margin: 0 0 0.3em;
+	font-size: 1.25em;
+}
+div.entry > p,
+div.entry > ul,
+div.entry > ol {
+	margin-left: 0.8em;
+	margin-right: 0.8em;
+}
+
+div.right {
+	text-align: right;
+}
+
+/* フッター */
+div.credit {
+	margin-top: 2em;
+	padding-top: 0.3em;
+	border-top: 1px solid #99d;
+	text-align: right;
+	font-size: 0.85em;
+}
+
+/* スマホ幅のみ縦並び */
+@media screen and (max-width: 760px) {
+	body {
+		margin: 0.3em 0.5em;
+	}
+	div.cwrap {
+		flex-direction: column;
+	}
+	div.ccenter {
+		order: 1;
+		width: 100%;
+		padding: 0;
+	}
+	div.cleft {
+		order: 2;
+		width: 100%;
+		padding-right: 0;
+		border-right: none;
+		border-top: 1px solid #cce;
+		margin-top: 1em;
+	}
+	div.cright {
+		order: 3;
+		width: 100%;
+		padding-left: 0;
+		border-left: none;
+		border-top: 1px solid #cce;
+		margin-top: 0.6em;
+	}
+}
