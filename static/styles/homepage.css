@@ -203,6 +203,30 @@ form.search-box button:hover {
 	background-color: #dde;
 }
 
+form.search-page-form {
+	border: 1px solid #99d;
+	background-color: #f8f8ff;
+	padding: 0.4em 0.6em;
+	margin: 0.4em 0 0.8em;
+}
+form.search-page-form p {
+	margin: 0.4em 0;
+}
+div.tag-checkboxes {
+	margin-top: 0.3em;
+	line-height: 1.8;
+}
+label.tag-check {
+	display: inline-block;
+	border: 1px solid #99d;
+	background-color: #fff;
+	padding: 0 5px;
+	margin: 1px 4px 1px 0;
+	font-weight: normal;
+	font-size: 0.9em;
+	cursor: pointer;
+}
+
 div.calendar-widget {
 	margin: 0.2em 0 0.8em 0.2em;
 }

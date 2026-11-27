@@ -6,7 +6,7 @@ use std::{
 };
 
 use axum::{
-    extract::{Query, State},
+    extract::{RawQuery, State},
     http::StatusCode,
     response::Response,
 };
@@ -28,11 +28,52 @@ pub struct CalendarQuery {
     pub cal: Option<String>,
 }
 
-#[derive(Deserialize)]
-pub struct SearchQuery {
-    pub q: Option<String>,
-    pub tag: Option<String>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagMode {
+    And,
+    Or,
+}
+
+/// `/search` の複数タグ (`?tag=A&tag=B`) や日付範囲 (`since`/`until`) を保持するクエリ構造体。
+#[derive(Debug, PartialEq, Eq)]
+pub struct SearchParams {
+    pub q: String,
+    pub tags: Vec<String>,
+    pub tag_mode: TagMode,
+    pub since: String,
+    pub until: String,
     pub cal: Option<String>,
+}
+
+/// 検索式の構文木 (AST)。C++ の再帰下降パーサと同じ発想で組み立てる。
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueryExpr {
+    And(Box<QueryExpr>, Box<QueryExpr>),
+    Or(Box<QueryExpr>, Box<QueryExpr>),
+    Not(Box<QueryExpr>),
+    Pred(QueryPred),
+}
+
+/// 検索式の葉ノード（個々の条件）。
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueryPred {
+    /// タイトル・本文・タグ・スラッグのどこかに含まれる語句
+    Text(String),
+    /// `title:語句`
+    Title(String),
+    /// `tag:タグ名`（大文字・小文字無視の完全一致）
+    Tag(String),
+    /// `since:YYYY-MM-DD`
+    Since(String),
+    /// `until:YYYY-MM-DD`
+    Until(String),
+    /// 不正な演算子引数などで常に偽になるノード
+    AlwaysFalse,
+}
+
+pub struct ParsedQuery {
+    pub expr: Option<QueryExpr>,
+    pub warnings: Vec<String>,
 }
 
 /// 日記スラッグ補足入力（同日複数投稿用）の検証結果。
@@ -55,6 +96,44 @@ pub fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// URL クエリの `%XX` と `+` を UTF-8 文字列へデコードする。
+pub fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// カンマ（`,`）または読点（`、`）区切りのタグ入力を整形・重複除去して返す。
@@ -284,49 +363,13 @@ pub fn render_page_meta_bar(
     format!("<div class=\"entry-meta\">{}</div>\n", parts.join(" | "))
 }
 
-/// `{{search}}` ウィジェットおよび `/search` フォームを描画する。
-pub fn render_search_box_html(
-    initial_q: Option<&str>,
-    initial_tag: Option<&str>,
-    all_tags: &[(String, usize)],
-    compact: bool,
-) -> String {
-    let q_val = initial_q.unwrap_or("");
-    if compact {
-        return format!(
-            "<form class=\"search-box\" method=\"get\" action=\"/search\">\n\
-             <input type=\"text\" name=\"q\" value=\"{}\" placeholder=\"サイト内検索\" aria-label=\"サイト内検索\">\n\
-             <button type=\"submit\">検索</button>\n\
-             </form>\n",
-            escape_html(q_val)
-        );
-    }
-
-    let selected_tag = initial_tag.unwrap_or("");
-    let mut options = String::from("<option value=\"\">すべてのタグ</option>\n");
-    for (tag, count) in all_tags {
-        let sel = if !selected_tag.is_empty() && tag.eq_ignore_ascii_case(selected_tag) {
-            " selected"
-        } else {
-            ""
-        };
-        options.push_str(&format!(
-            "<option value=\"{}\"{}>{} ({})</option>\n",
-            escape_html(tag),
-            sel,
-            escape_html(tag),
-            count
-        ));
-    }
-
-    format!(
-        "<form class=\"cms-form search-page-form\" method=\"get\" action=\"/search\">\n\
-         <p><input type=\"text\" name=\"q\" size=\"34\" value=\"{}\" placeholder=\"キーワード (スペース区切りでAND検索)\">\n\
-         <select name=\"tag\" aria-label=\"タグで絞り込み\">{}</select>\n\
-         <input type=\"submit\" value=\"検索\"></p>\n\
+/// `{{search}}` ウィジェット用のコンパクトなサイト内検索フォームを描画する。
+pub fn render_search_box_html() -> String {
+    String::from(
+        "<form class=\"search-box\" method=\"get\" action=\"/search\">\n\
+         <input type=\"text\" name=\"q\" placeholder=\"サイト内検索 / tag:名\" aria-label=\"サイト内検索\">\n\
+         <button type=\"submit\">検索</button>\n\
          </form>\n",
-        escape_html(q_val),
-        options
     )
 }
 
@@ -448,47 +491,538 @@ pub fn render_calendar_html(pages: &[PageSummary], target_ym: Option<(i32, u32)>
     html
 }
 
-/// `GET /search` — サイト全体（通常ページ＋技術ブログ/日記）のキーワード・タグ横断検索。
+/// URL クエリ文字列 (`?q=...&tag=A&tag=B&tag_mode=or&since=...&until=...`) を安全に分解する。
+///
+/// Axum 標準の `Query<T>` (`serde_urlencoded`) は `?tag=A&tag=B` の重複キーを `Vec<String>` に
+/// 変換できないため、`RawQuery` から直接パースして複数タグチェックボックスを扱えるようにする。
+pub fn parse_search_params(raw_query: Option<&str>) -> SearchParams {
+    let mut params = SearchParams {
+        q: String::new(),
+        tags: Vec::new(),
+        tag_mode: TagMode::And,
+        since: String::new(),
+        until: String::new(),
+        cal: None,
+    };
+    let mut seen_tags = HashSet::new();
+
+    let Some(raw) = raw_query else {
+        return params;
+    };
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = url_decode(raw_k);
+        let val = url_decode(raw_v);
+        match key.as_str() {
+            "q" => params.q = val.trim().to_string(),
+            "tag" => {
+                let tag = val.trim();
+                if !tag.is_empty() && seen_tags.insert(tag.to_lowercase()) {
+                    params.tags.push(tag.to_string());
+                }
+            }
+            "tag_mode" => {
+                if val.eq_ignore_ascii_case("or") {
+                    params.tag_mode = TagMode::Or;
+                } else {
+                    params.tag_mode = TagMode::And;
+                }
+            }
+            "since" => params.since = val.trim().to_string(),
+            "until" => params.until = val.trim().to_string(),
+            "cal" => {
+                let c = val.trim();
+                if !c.is_empty() {
+                    params.cal = Some(c.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    params
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    LParen,
+    RParen,
+    And,
+    Or,
+    Not,
+    Word(String),
+}
+
+fn tokenize_query(input: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut chars = input.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '(' {
+            chars.next();
+            tokens.push(Token::LParen);
+            continue;
+        }
+        if ch == ')' {
+            chars.next();
+            tokens.push(Token::RParen);
+            continue;
+        }
+        if ch == '-' {
+            chars.next();
+            if chars.peek().is_some_and(|c| !c.is_whitespace() && *c != ')') {
+                tokens.push(Token::Not);
+            } else {
+                tokens.push(Token::Word("-".to_string()));
+            }
+            continue;
+        }
+
+        let mut buf = String::new();
+        let mut had_quotes = false;
+        while let Some(&c) = chars.peek() {
+            if c == '"' {
+                had_quotes = true;
+                chars.next();
+                for qch in chars.by_ref() {
+                    if qch == '"' {
+                        break;
+                    }
+                    buf.push(qch);
+                }
+            } else if c.is_whitespace() || c == '(' || c == ')' {
+                break;
+            } else {
+                buf.push(c);
+                chars.next();
+            }
+        }
+
+        if buf.is_empty() && !had_quotes {
+            continue;
+        }
+        if !had_quotes {
+            match buf.as_str() {
+                "AND" => {
+                    tokens.push(Token::And);
+                    continue;
+                }
+                "OR" => {
+                    tokens.push(Token::Or);
+                    continue;
+                }
+                "NOT" => {
+                    tokens.push(Token::Not);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if !buf.is_empty() {
+            tokens.push(Token::Word(buf));
+        }
+    }
+    tokens
+}
+
+struct QueryParser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+    warnings: Vec<String>,
+}
+
+impl<'a> QueryParser<'a> {
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<&Token> {
+        let tok = self.tokens.get(self.pos);
+        if tok.is_some() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn parse_or(&mut self) -> Option<QueryExpr> {
+        let mut lhs = self.parse_and()?;
+        while matches!(self.peek(), Some(Token::Or)) {
+            self.next();
+            if let Some(rhs) = self.parse_and() {
+                lhs = QueryExpr::Or(Box::new(lhs), Box::new(rhs));
+            } else {
+                self.warnings
+                    .push("OR の右側に検索条件がありません。".to_string());
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_and(&mut self) -> Option<QueryExpr> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            if matches!(self.peek(), Some(Token::And)) {
+                self.next();
+                if let Some(rhs) = self.parse_unary() {
+                    lhs = QueryExpr::And(Box::new(lhs), Box::new(rhs));
+                } else {
+                    self.warnings
+                        .push("AND の右側に検索条件がありません。".to_string());
+                    break;
+                }
+            } else if matches!(
+                self.peek(),
+                Some(Token::Word(_) | Token::LParen | Token::Not)
+            ) {
+                // スペース区切りは暗黙の AND として結合する
+                let rhs = self.parse_unary()?;
+                lhs = QueryExpr::And(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<QueryExpr> {
+        if matches!(self.peek(), Some(Token::Not)) {
+            self.next();
+            if let Some(inner) = self.parse_unary() {
+                return Some(QueryExpr::Not(Box::new(inner)));
+            }
+            self.warnings
+                .push("NOT / - の後ろに検索条件がありません。".to_string());
+            return None;
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Option<QueryExpr> {
+        match self.peek() {
+            Some(Token::LParen) => {
+                self.next();
+                let inner = self.parse_or();
+                if matches!(self.peek(), Some(Token::RParen)) {
+                    self.next();
+                } else {
+                    self.warnings
+                        .push("閉じ括弧 ) が不足していたため補完しました。".to_string());
+                }
+                inner
+            }
+            Some(Token::Word(w)) => {
+                let word = w.clone();
+                self.next();
+                Some(QueryExpr::Pred(word_to_pred(&word, &mut self.warnings)))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn word_to_pred(word: &str, warnings: &mut Vec<String>) -> QueryPred {
+    if word.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tag:")) {
+        let tag = word[4..].trim();
+        if tag.is_empty() {
+            warnings.push("tag: の後ろにタグ名を指定してください。".to_string());
+            return QueryPred::AlwaysFalse;
+        }
+        return QueryPred::Tag(tag.to_string());
+    }
+    if word.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("since:")) {
+        let date = word[6..].trim();
+        if is_valid_diary_date(date) {
+            return QueryPred::Since(date.to_string());
+        }
+        warnings.push(format!("since:{date} は YYYY-MM-DD 形式で指定してください。"));
+        return QueryPred::AlwaysFalse;
+    }
+    if word.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("until:")) {
+        let date = word[6..].trim();
+        if is_valid_diary_date(date) {
+            return QueryPred::Until(date.to_string());
+        }
+        warnings.push(format!("until:{date} は YYYY-MM-DD 形式で指定してください。"));
+        return QueryPred::AlwaysFalse;
+    }
+    if word.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("title:")) {
+        let kw = word[6..].trim();
+        if kw.is_empty() {
+            warnings.push("title: の後ろに語句を指定してください。".to_string());
+            return QueryPred::AlwaysFalse;
+        }
+        return QueryPred::Title(kw.to_lowercase());
+    }
+    QueryPred::Text(word.to_lowercase())
+}
+
+/// 検索クエリ文字列を構文木 (`QueryExpr`) にパースする（優先順位: `()`・`NOT`/`-` ＞ `AND` ＞ `OR`）。
+pub fn parse_search_query(input: &str) -> ParsedQuery {
+    let tokens = tokenize_query(input);
+    let mut parser = QueryParser {
+        tokens: &tokens,
+        pos: 0,
+        warnings: Vec::new(),
+    };
+    let mut expr = parser.parse_or();
+    while let Some(tok) = parser.peek() {
+        match tok {
+            Token::RParen => {
+                parser
+                    .warnings
+                    .push("対応する ( が無い閉じ括弧 ) を無視しました。".to_string());
+                parser.pos += 1;
+            }
+            Token::And | Token::Or => {
+                parser
+                    .warnings
+                    .push("演算子の位置が正しくないため一部を無視しました。".to_string());
+                parser.pos += 1;
+            }
+            _ => {}
+        }
+        if let Some(more) = parser.parse_or() {
+            expr = Some(match expr {
+                Some(prev) => QueryExpr::And(Box::new(prev), Box::new(more)),
+                None => more,
+            });
+        } else if parser.peek().is_none() {
+            break;
+        }
+    }
+    ParsedQuery {
+        expr,
+        warnings: parser.warnings,
+    }
+}
+
+pub fn eval_query(expr: &QueryExpr, page: &PageSummary) -> bool {
+    match expr {
+        QueryExpr::And(a, b) => eval_query(a, page) && eval_query(b, page),
+        QueryExpr::Or(a, b) => eval_query(a, page) || eval_query(b, page),
+        QueryExpr::Not(inner) => !eval_query(inner, page),
+        QueryExpr::Pred(pred) => eval_pred(pred, page),
+    }
+}
+
+fn eval_pred(pred: &QueryPred, page: &PageSummary) -> bool {
+    match pred {
+        QueryPred::Text(term) => {
+            page.title.to_lowercase().contains(term)
+                || page.slug.to_lowercase().contains(term)
+                || page.body_text.to_lowercase().contains(term)
+                || page.tags.iter().any(|t| t.to_lowercase().contains(term))
+        }
+        QueryPred::Title(kw) => page.title.to_lowercase().contains(kw),
+        QueryPred::Tag(tag) => page.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)),
+        QueryPred::Since(date) => page
+            .diary_date
+            .as_deref()
+            .is_some_and(|d| d >= date.as_str()),
+        QueryPred::Until(date) => page
+            .diary_date
+            .as_deref()
+            .is_some_and(|d| d <= date.as_str()),
+        QueryPred::AlwaysFalse => false,
+    }
+}
+
+fn collect_snippet_terms(expr: &QueryExpr, out: &mut Vec<String>) {
+    match expr {
+        QueryExpr::And(a, b) | QueryExpr::Or(a, b) => {
+            collect_snippet_terms(a, out);
+            collect_snippet_terms(b, out);
+        }
+        QueryExpr::Not(_) => {}
+        QueryExpr::Pred(QueryPred::Text(t) | QueryPred::Title(t)) => {
+            if !t.is_empty() {
+                out.push(t.clone());
+            }
+        }
+        QueryExpr::Pred(_) => {}
+    }
+}
+
+fn render_search_page_form(params: &SearchParams, all_tags: &[(String, usize)]) -> String {
+    let mut checks = String::new();
+    if all_tags.is_empty() {
+        checks.push_str("<small>（まだタグがありません）</small>");
+    } else {
+        for (tag, count) in all_tags {
+            let checked = if params.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                " checked"
+            } else {
+                ""
+            };
+            checks.push_str(&format!(
+                "<label class=\"tag-check\"><input type=\"checkbox\" name=\"tag\" value=\"{}\"{}> {} ({})</label>\n",
+                escape_html(tag),
+                checked,
+                escape_html(tag),
+                count
+            ));
+        }
+    }
+
+    let and_checked = if params.tag_mode == TagMode::And {
+        " checked"
+    } else {
+        ""
+    };
+    let or_checked = if params.tag_mode == TagMode::Or {
+        " checked"
+    } else {
+        ""
+    };
+
+    format!(
+        "<form class=\"cms-form search-page-form\" method=\"get\" action=\"/search\">\n\
+         <p><label for=\"search-q\">キーワード / 検索式:</label><br>\n\
+         <input id=\"search-q\" type=\"text\" name=\"q\" size=\"46\" value=\"{}\" placeholder=\"例: Rust メモ  または  (tag:Rust OR tag:日記) AND tag:web\"></p>\n\
+         <p><label for=\"search-since\">期間:</label>\n\
+         <input id=\"search-since\" type=\"date\" name=\"since\" value=\"{}\" aria-label=\"開始日\"> 〜 \
+         <input id=\"search-until\" type=\"date\" name=\"until\" value=\"{}\" aria-label=\"終了日\"></p>\n\
+         <p>タグ選択:\n\
+         <label><input type=\"radio\" name=\"tag_mode\" value=\"and\"{and_checked}> すべて含む (AND)</label>\n\
+         <label><input type=\"radio\" name=\"tag_mode\" value=\"or\"{or_checked}> いずれか含む (OR)</label>\n\
+         <div class=\"tag-checkboxes\">{checks}</div></p>\n\
+         <p><input type=\"submit\" value=\"検索する\"> <a href=\"/search\">条件をクリア</a></p>\n\
+         <p><small>検索式ヒント: <code>tag:タグ名</code> / <code>title:語句</code> / <code>since:YYYY-MM-DD</code> / <code>until:YYYY-MM-DD</code> / <code>AND</code> / <code>OR</code> / <code>NOT</code> / <code>-除外語</code> / <code>( )</code> がそのまま使えます。</small></p>\n\
+         </form>\n",
+        escape_html(&params.q),
+        escape_html(&params.since),
+        escape_html(&params.until),
+    )
+}
+
+/// `GET /search` — サイト全体（通常ページ＋技術ブログ/日記）の複合検索・タグ・期間絞り込み。
 pub async fn show_search(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
-    Query(query): Query<SearchQuery>,
+    RawQuery(raw_query): RawQuery,
 ) -> Response {
     let session = current_session(&state, &cookies);
     let all_pages = collect_pages(&state.content_dir);
     let all_tags = collect_tag_counts(&all_pages);
 
-    let raw_q = query.q.as_deref().unwrap_or("").trim();
-    let raw_tag = query.tag.as_deref().unwrap_or("").trim();
-    let terms: Vec<String> = raw_q
-        .split_whitespace()
-        .map(str::to_lowercase)
+    let params = parse_search_params(raw_query.as_deref());
+    let parsed = parse_search_query(&params.q);
+    let mut warnings = parsed.warnings;
+
+    let since_valid = if params.since.is_empty() {
+        None
+    } else if is_valid_diary_date(&params.since) {
+        Some(params.since.as_str())
+    } else {
+        warnings.push("開始日 (since) は YYYY-MM-DD 形式で指定してください。".to_string());
+        None
+    };
+    let until_valid = if params.until.is_empty() {
+        None
+    } else if is_valid_diary_date(&params.until) {
+        Some(params.until.as_str())
+    } else {
+        warnings.push("終了日 (until) は YYYY-MM-DD 形式で指定してください。".to_string());
+        None
+    };
+
+    let mut snippet_terms = Vec::new();
+    if let Some(ref expr) = parsed.expr {
+        collect_snippet_terms(expr, &mut snippet_terms);
+    }
+
+    let has_filter = parsed.expr.is_some()
+        || !params.tags.is_empty()
+        || since_valid.is_some()
+        || until_valid.is_some();
+
+    let mut matches: Vec<&PageSummary> = all_pages
+        .iter()
+        .filter(|page| {
+            if let Some(ref expr) = parsed.expr
+                && !eval_query(expr, page)
+            {
+                return false;
+            }
+            if !params.tags.is_empty() {
+                let tag_ok = match params.tag_mode {
+                    TagMode::And => params
+                        .tags
+                        .iter()
+                        .all(|t| page.tags.iter().any(|pt| pt.eq_ignore_ascii_case(t))),
+                    TagMode::Or => params
+                        .tags
+                        .iter()
+                        .any(|t| page.tags.iter().any(|pt| pt.eq_ignore_ascii_case(t))),
+                };
+                if !tag_ok {
+                    return false;
+                }
+            }
+            if let Some(s) = since_valid
+                && !page.diary_date.as_deref().is_some_and(|d| d >= s)
+            {
+                return false;
+            }
+            if let Some(u) = until_valid
+                && !page.diary_date.as_deref().is_some_and(|d| d <= u)
+            {
+                return false;
+            }
+            true
+        })
         .collect();
 
-    let matches: Vec<&PageSummary> = all_pages
-        .iter()
-        .filter(|page| page_matches(page, &terms, raw_tag))
-        .collect();
+    matches.sort_by(|a, b| {
+        b.diary_date
+            .cmp(&a.diary_date)
+            .then_with(|| b.modified.cmp(&a.modified))
+    });
 
     let mut body = String::from("<h1>サイト内検索・タグ一覧</h1>\n");
-    body.push_str(&render_search_box_html(
-        (!raw_q.is_empty()).then_some(raw_q),
-        (!raw_tag.is_empty()).then_some(raw_tag),
-        &all_tags,
-        false,
-    ));
+    body.push_str(&render_search_page_form(&params, &all_tags));
 
-    let has_filter = !terms.is_empty() || !raw_tag.is_empty();
+    for warn in &warnings {
+        body.push_str(&format!(
+            "<div class='notice error'>{}</div>\n",
+            escape_html(warn)
+        ));
+    }
+
     if has_filter {
         let mut conds = Vec::new();
-        if !raw_q.is_empty() {
-            conds.push(format!("キーワード「{}」", escape_html(raw_q)));
+        if !params.q.is_empty() {
+            conds.push(format!("式: <code>{}</code>", escape_html(&params.q)));
         }
-        if !raw_tag.is_empty() {
-            conds.push(format!("タグ「{}」", escape_html(raw_tag)));
+        if !params.tags.is_empty() {
+            let joiner = match params.tag_mode {
+                TagMode::And => " AND ",
+                TagMode::Or => " OR ",
+            };
+            let joined = params
+                .tags
+                .iter()
+                .map(|t| escape_html(t))
+                .collect::<Vec<_>>()
+                .join(joiner);
+            conds.push(format!("タグ: {joined}"));
         }
+        if let Some(s) = since_valid {
+            conds.push(format!("{} 以降", escape_html(s)));
+        }
+        if let Some(u) = until_valid {
+            conds.push(format!("{} 以前", escape_html(u)));
+        }
+
         body.push_str(&format!(
-            "<p>{} の検索結果: <strong>{}</strong> 件 (<a href=\"/search\">条件をクリア</a>)</p>\n",
+            "<p>{} の検索結果: <strong>{}</strong> 件</p>\n",
             conds.join(" / "),
             matches.len()
         ));
@@ -497,7 +1031,7 @@ pub async fn show_search(
             body.push_str("<div class='entry'><p>該当するページは見つかりませんでした。</p></div>\n");
         } else {
             for page in matches {
-                let snippet = make_search_snippet(&page.body_text, &terms);
+                let snippet = make_search_snippet(&page.body_text, &snippet_terms);
                 let meta = render_page_meta_bar(page.diary_date.as_deref(), &page.tags, None);
                 body.push_str(&format!(
                     "<div class='entry'>\n<h2><a href=\"{}\">{}</a></h2>\n{}\n<p>{}</p>\n</div>\n",
@@ -509,13 +1043,13 @@ pub async fn show_search(
             }
         }
     } else {
-        body.push_str("<p>キーワード入力、または下のタグをクリックすると対象の記事・ページを絞り込めます。</p>\n");
+        body.push_str("<p>キーワード・期間・タグチェックボックスを指定して検索するか、下のタグをクリックして絞り込めます。</p>\n");
     }
 
     body.push_str("<h2>すべてのタグ</h2>\n");
     body.push_str(&render_tags_html(&all_pages));
 
-    let cal_ym = parse_year_month(query.cal.as_deref());
+    let cal_ym = parse_year_month(params.cal.as_deref());
 
     render_layout_for_month(
         &state,
@@ -529,33 +1063,6 @@ pub async fn show_search(
         },
         cal_ym,
     )
-}
-
-fn page_matches(page: &PageSummary, terms: &[String], tag_filter: &str) -> bool {
-    if !tag_filter.is_empty()
-        && !page
-            .tags
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case(tag_filter))
-    {
-        return false;
-    }
-    if terms.is_empty() {
-        return true;
-    }
-
-    let title_l = page.title.to_lowercase();
-    let slug_l = page.slug.to_lowercase();
-    let body_l = page.body_text.to_lowercase();
-    let tags_l: Vec<String> = page.tags.iter().map(|t| t.to_lowercase()).collect();
-
-    // スペース区切りの全キーワードを含むか (AND 検索)
-    terms.iter().all(|term| {
-        title_l.contains(term)
-            || slug_l.contains(term)
-            || body_l.contains(term)
-            || tags_l.iter().any(|t| t.contains(term))
-    })
 }
 
 /// UTF-8 文字単位（`Vec<char>`）で安全に本文スニペットを切り出す（日本語のマルチバイト境界でパニックしない）。

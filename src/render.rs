@@ -12,7 +12,7 @@ use pulldown_cmark::{Options, Parser, html};
 use crate::{
     AppState,
     auth::AdminSession,
-    blog::{collect_tag_counts, render_calendar_html, render_search_box_html, render_tags_html},
+    blog::{render_calendar_html, render_search_box_html, render_tags_html},
     content::{PageSummary, collect_pages},
 };
 
@@ -283,8 +283,7 @@ fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<Stri
             if parts.next().is_some() {
                 return None;
             }
-            let tag_counts = collect_tag_counts(ctx.pages);
-            Some(render_search_box_html(None, None, &tag_counts, true))
+            Some(render_search_box_html())
         }
         "moecounter" => {
             let name = parts

@@ -18,7 +18,7 @@ use tower_cookies::Key;
 use crate::{
     AppState,
     auth::{AuthState, hash_password, verify_password},
-    blog::{extract_tags_from_markdown, parse_tags, url_encode},
+    blog::{eval_query, extract_tags_from_markdown, parse_search_query, parse_tags, url_encode},
     build_app,
     content::{PageSummary, is_valid_diary_date, normalize_slug, normalize_writable_slug},
     render::{WidgetContext, render_markdown, render_markdown_with_widgets},
@@ -823,4 +823,121 @@ async fn tech_blog_multi_post_tags_full_search_and_calendar_work() {
     let (_, updated_page) = send_get(&app, "/diary/2026-11-28-axum-search.html", None).await;
     assert!(updated_page.contains("Axum で全文検索（更新版）"));
     assert!(updated_page.contains("追記しました。"));
+}
+
+#[test]
+fn query_parser_supports_boolean_ops_parens_tags_and_date_range() {
+    let rust_web = PageSummary {
+        slug: "diary/2026-11-28-rust-web".to_string(),
+        url: "/diary/2026-11-28-rust-web.html".to_string(),
+        title: "Rust Web開発".to_string(),
+        tags: vec!["Rust".to_string(), "web".to_string()],
+        diary_date: Some("2026-11-28".to_string()),
+        body_text: "Axum で書いた".to_string(),
+        modified: SystemTime::UNIX_EPOCH,
+    };
+    let diary_web = PageSummary {
+        slug: "diary/2026-11-15-memo".to_string(),
+        url: "/diary/2026-11-15-memo.html".to_string(),
+        title: "Web日記".to_string(),
+        tags: vec!["diary".to_string(), "web".to_string()],
+        diary_date: Some("2026-11-15".to_string()),
+        body_text: "CSS の調整".to_string(),
+        modified: SystemTime::UNIX_EPOCH,
+    };
+    let rust_only = PageSummary {
+        slug: "diary/2026-11-01-cli".to_string(),
+        url: "/diary/2026-11-01-cli.html".to_string(),
+        title: "CLIツール".to_string(),
+        tags: vec!["Rust".to_string()],
+        diary_date: Some("2026-11-01".to_string()),
+        body_text: "CLI".to_string(),
+        modified: SystemTime::UNIX_EPOCH,
+    };
+
+    // `(tag:Rust OR tag:diary) AND tag:web`
+    let parsed = parse_search_query("(tag:Rust OR tag:diary) AND tag:web");
+    assert!(parsed.warnings.is_empty());
+    let expr = parsed.expr.unwrap();
+    assert!(eval_query(&expr, &rust_web));
+    assert!(eval_query(&expr, &diary_web));
+    assert!(!eval_query(&expr, &rust_only));
+
+    // `since:2026-11-10 until:2026-11-20 -tag:Rust`
+    let parsed_date = parse_search_query("since:2026-11-10 until:2026-11-20 -tag:Rust");
+    assert!(parsed_date.warnings.is_empty());
+    let expr_date = parsed_date.expr.unwrap();
+    assert!(!eval_query(&expr_date, &rust_web));
+    assert!(eval_query(&expr_date, &diary_web));
+    assert!(!eval_query(&expr_date, &rust_only));
+
+    // 不正な括弧・日付があってもパニックせず警告を返しつつ回復する
+    let bad = parse_search_query("(tag:Rust OR");
+    assert!(!bad.warnings.is_empty());
+    assert!(bad.expr.is_some());
+}
+
+#[tokio::test]
+async fn search_supports_boolean_expressions_and_checkbox_date_filters() {
+    let (app, _guard, _) = setup_test_app(true);
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    for (date, slug, tags, title, body) in [
+        ("2026-11-05", "rust-cli", "Rust", "古いRust記事", "CLI の話"),
+        ("2026-11-20", "diary-web", "diary, web", "Web日記メモ", "CSS の話"),
+        ("2026-11-28", "rust-web", "Rust, web", "AxumとWeb", "Web サーバーの話"),
+    ] {
+        let (status, _, _) = send_form_post(
+            &app,
+            "/_admin/diary",
+            Some(&cookie),
+            &[
+                ("csrf_token", &csrf),
+                ("date", date),
+                ("slug", slug),
+                ("tags", tags),
+                ("title", title),
+                ("body", body),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+    }
+
+    fn center_pane(html: &str) -> &str {
+        let start = html.find("<div class=\"ccenter\">").unwrap();
+        let end = html[start..].find("<div class=\"cright\">").unwrap() + start;
+        &html[start..end]
+    }
+
+    // 1. 高度な検索式 `(tag:Rust OR tag:diary) AND tag:web`
+    let q_expr = url_encode("(tag:Rust OR tag:diary) AND tag:web");
+    let (status, html_expr) = send_get(&app, &format!("/search?q={q_expr}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let c_expr = center_pane(&html_expr);
+    assert!(c_expr.contains("AxumとWeb"));
+    assert!(c_expr.contains("Web日記メモ"));
+    assert!(!c_expr.contains("古いRust記事"));
+
+    // 2. フォーム UI の複数タグチェックボックス (`tag_mode=or`) ＋ 日付範囲 (`since`/`until`)
+    let (status, html_ui_or) = send_get(
+        &app,
+        "/search?tag=Rust&tag=diary&tag_mode=or&since=2026-11-10&until=2026-11-25",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let c_or = center_pane(&html_ui_or);
+    assert!(c_or.contains("Web日記メモ"));
+    assert!(!c_or.contains("古いRust記事"));
+    assert!(!c_or.contains("AxumとWeb"));
+
+    // 3. フォーム UI の `tag_mode=and` (`Rust` AND `web`)
+    let (status, html_ui_and) =
+        send_get(&app, "/search?tag=Rust&tag=web&tag_mode=and", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let c_and = center_pane(&html_ui_and);
+    assert!(c_and.contains("AxumとWeb"));
+    assert!(!c_and.contains("Web日記メモ"));
+    assert!(!c_and.contains("古いRust記事"));
 }
