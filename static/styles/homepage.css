@@ -146,6 +146,106 @@ div.counter img {
 	display: block;
 }
 
+/* タグ・メタ情報・サイト検索・月間テーブルカレンダー */
+div.entry-meta {
+	font-size: 0.85em;
+	color: #336;
+	background-color: #f4f4ff;
+	border-bottom: 1px solid #cce;
+	padding: 2px 0.8em;
+	margin-bottom: 0.4em;
+}
+
+div.tag-list {
+	margin: 0.2em 0 0.8em 0.2em;
+	line-height: 1.7;
+}
+
+a.tag-chip {
+	display: inline-block;
+	border: 1px solid #99d;
+	background-color: #eef;
+	padding: 0 5px;
+	margin: 1px 2px 1px 0;
+	font-size: 0.85em;
+	font-weight: normal;
+}
+a.tag-chip:hover {
+	background-color: #dde;
+	text-decoration: none;
+}
+
+form.search-box {
+	display: flex;
+	gap: 3px;
+	margin: 0.3em 0 0.8em 0.2em;
+}
+form.search-box input[type="text"] {
+	flex: 1;
+	min-width: 0;
+	border: 1px solid #99d;
+	background-color: #fff;
+	color: #002;
+	padding: 2px 4px;
+	font-size: 0.9em;
+}
+form.search-box button {
+	border: 1px solid #44a;
+	background-color: #eef;
+	color: #002;
+	padding: 1px 6px;
+	font-size: 0.85em;
+	font-weight: bold;
+	cursor: pointer;
+	flex-shrink: 0;
+}
+form.search-box button:hover {
+	background-color: #dde;
+}
+
+div.calendar-widget {
+	margin: 0.2em 0 0.8em 0.2em;
+}
+div.calendar-nav {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	font-size: 0.85em;
+	font-weight: bold;
+	margin-bottom: 2px;
+}
+table.calendar {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 0.85em;
+	text-align: center;
+}
+table.calendar th,
+table.calendar td {
+	border: 1px solid #cce;
+	padding: 1px 2px;
+}
+table.calendar th {
+	background-color: #eef;
+	font-weight: bold;
+}
+table.calendar th.sun,
+table.calendar td.sun {
+	color: #a33;
+}
+table.calendar th.sat,
+table.calendar td.sat {
+	color: #33a;
+}
+table.calendar td.has-post {
+	background-color: #dde;
+	font-weight: bold;
+}
+table.calendar td.today {
+	border: 1px solid #44a;
+	background-color: #ffc;
+}
+
 div.module {
 	border: 1px solid #44a;
 	margin: 0.3em 0 0.8em;

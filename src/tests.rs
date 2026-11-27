@@ -18,9 +18,10 @@ use tower_cookies::Key;
 use crate::{
     AppState,
     auth::{AuthState, hash_password, verify_password},
+    blog::{extract_tags_from_markdown, parse_tags, url_encode},
     build_app,
     content::{PageSummary, is_valid_diary_date, normalize_slug, normalize_writable_slug},
-    render::{render_markdown, render_markdown_with_widgets},
+    render::{WidgetContext, render_markdown, render_markdown_with_widgets},
     upload::sanitize_upload_filename,
 };
 
@@ -109,20 +110,6 @@ fn form_encode(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 /// `Set-Cookie` ヘッダから `name=value` 部分（次のリクエストの `Cookie:` に送る文字列）を抜き出す。
 fn extract_session_cookie_pair(headers: &axum::http::HeaderMap) -> Option<String> {
     for val in headers.get_all(header::SET_COOKIE) {
@@ -200,13 +187,21 @@ fn markdown_renders_headings_and_links() {
 fn markdown_widgets_expand_recent_pagelist_and_moecounter_safely() {
     let pages = vec![
         PageSummary {
+            slug: "index".to_string(),
             url: "/".to_string(),
             title: "トップ".to_string(),
+            tags: vec!["紹介".to_string()],
+            diary_date: None,
+            body_text: "# トップ".to_string(),
             modified: SystemTime::UNIX_EPOCH,
         },
         PageSummary {
-            url: "/about.html".to_string(),
-            title: "自己紹介".to_string(),
+            slug: "diary/2026-11-28".to_string(),
+            url: "/diary/2026-11-28.html".to_string(),
+            title: "Rustメモ".to_string(),
+            tags: vec!["Rust".to_string(), "日記".to_string()],
+            diary_date: Some("2026-11-28".to_string()),
+            body_text: "# Rustメモ".to_string(),
             modified: SystemTime::UNIX_EPOCH,
         },
     ];
@@ -217,6 +212,15 @@ fn markdown_widgets_expand_recent_pagelist_and_moecounter_safely() {
 ### 一覧
 {{pagelist}}
 
+### カレンダー
+{{calendar:2026-11}}
+
+### タグ
+{{tags}}
+
+### 検索
+{{search}}
+
 ### カウンター
 {{moecounter:my-site:rule34}}
 {{moecounter:bad\"onclick=x:rule34}}
@@ -224,19 +228,45 @@ fn markdown_widgets_expand_recent_pagelist_and_moecounter_safely() {
 ```
 {{recent}}
 {{moecounter}}
+{{calendar}}
 ```
 ";
-    let html = render_markdown_with_widgets(md, &pages);
-    // `recent:1` は 1 件だけ展開されるため、2 件目 `/about.html` は `pagelist` 側の 1 回だけ登場する
+    let ctx = WidgetContext {
+        pages: &pages,
+        calendar_ym: Some((2026, 11)),
+    };
+    let html = render_markdown_with_widgets(md, &ctx);
+    // `recent:1` は 1 件だけ展開されるため、2 件目 `/diary/2026-11-28.html` は `pagelist` 側の 1 回だけ登場する
     assert!(html.contains("<a href=\"/\">トップ</a>"));
-    assert_eq!(html.matches("/about.html").count(), 1);
-    assert!(html.contains("<a href=\"/about.html\">自己紹介</a>"));
+    assert_eq!(html.matches("<a href=\"/diary/2026-11-28.html\">").count(), 1);
+    assert!(html.contains("<a href=\"/diary/2026-11-28.html\">Rustメモ</a>"));
+    // `calendar:2026-11` は 11/28 の日付リンクと前後月ナビを生成する
+    assert!(html.contains("<span>2026年11月</span>"));
+    assert!(html.contains("?cal=2026-10"));
+    assert!(html.contains("?cal=2026-12"));
+    assert!(html.contains("<a href=\"/diary/?date=2026-11-28\">28</a>"));
+    // `tags` と `search` が展開される
+    assert!(html.contains("href=\"/search?tag=Rust\""));
+    assert!(html.contains("action=\"/search\""));
     // `moecounter` は rule34 テーマ＋darkmode=0 の `<object>` を生成し、不正文字入りは展開されず生文字として残る
     assert!(html.contains("<object type=\"image/svg+xml\" data=\"https://count.getloli.com/@my-site?theme=rule34&amp;darkmode=0\""));
     assert_eq!(html.matches("<object ").count(), 1);
     assert!(html.contains("{{moecounter:bad"));
-    // コードブロック内の `{{recent}}` / `{{moecounter}}` は展開されない
-    assert!(html.contains("<code>{{recent}}\n{{moecounter}}\n</code>"));
+    // コードブロック内の `{{...}}` は展開されない
+    assert!(html.contains("<code>{{recent}}\n{{moecounter}}\n{{calendar}}\n</code>"));
+}
+
+#[test]
+fn tag_parser_and_markdown_meta_extractor_handle_japanese_and_dedup() {
+    assert_eq!(
+        parse_tags("Rust, 日記、rust, Axum , "),
+        vec!["Rust".to_string(), "日記".to_string(), "Axum".to_string()]
+    );
+    let md = "# タイトル\n<!-- tags: Rust, 技術ブログ, rust -->\n\n```\n<!-- tags: FakeTag -->\n```\n";
+    assert_eq!(
+        extract_tags_from_markdown(md),
+        vec!["Rust".to_string(), "技術ブログ".to_string()]
+    );
 }
 
 #[test]
@@ -649,4 +679,148 @@ async fn left_and_right_panes_can_be_edited_and_place_widgets_via_markdown() {
     assert_eq!(status, StatusCode::OK);
     assert!(!list_html.contains("/right.html"));
     assert!(!list_html.contains("right.md"));
+}
+
+#[tokio::test]
+async fn tech_blog_multi_post_tags_full_search_and_calendar_work() {
+    let (app, _guard, content_dir) = setup_test_app(true);
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    // サイドバーに {{calendar}} / {{tags}} / {{search}} を配置
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/save",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("slug", "right"),
+            ("markdown", "### カレンダー\n\n{{calendar}}\n\n### タグ\n\n{{tags}}\n\n### 検索\n\n{{search}}\n"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // 1. 同じ日 (2026-11-28) に 3 本投稿（空スラッグ→自動連番、および任意スラッグ）
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/diary",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("date", "2026-11-28"),
+            ("tags", "日記, Rust"),
+            ("title", "朝の日記"),
+            ("body", "朝から Rust を書いた。"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(content_dir.join("diary/2026-11-28.md").is_file());
+
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/diary",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("date", "2026-11-28"),
+            ("slug", "axum-search"),
+            ("tags", "Rust, Axum"),
+            ("title", "Axum で全文検索"),
+            ("body", "サイト内検索を実装したメモ。"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/diary/2026-11-28-axum-search.html");
+
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/diary",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("date", "2026-11-28"),
+            ("tags", "日記"),
+            ("title", "夜の追記"),
+            ("body", "空スラッグでも上書きされず連番になる。"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/diary/2026-11-28-2.html");
+    assert!(content_dir.join("diary/2026-11-28.md").is_file());
+    assert!(content_dir.join("diary/2026-11-28-2.md").is_file());
+
+    // 2. 通常ページにもタグを付ける（サイト全体検索＋タグ横断の確認）
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/save",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("slug", "about"),
+            ("markdown", "# このサイトについて\n<!-- tags: Rust, 自己紹介 -->\n\nRust 製の個人サイトです。\n"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // 3. サイト全体検索: キーワード & タグ横断で通常ページも日記もヒットする
+    let (status, search_rust) = send_get(&app, "/search?tag=Rust", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(search_rust.contains("このサイトについて"));
+    assert!(search_rust.contains("Axum で全文検索"));
+    assert!(search_rust.contains("朝の日記"));
+    assert!(!search_rust.contains("夜の追記"));
+
+    let (status, search_kw) = send_get(&app, "/search?q=%E5%85%A8%E6%96%87%E6%A4%9C%E7%B4%A2", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(search_kw.contains("Axum で全文検索"));
+    assert!(!search_kw.contains("朝の日記"));
+
+    // 4. 日記フィルタ (/diary/?date=2026-11-28 / ?tag=日記) & カレンダー (?cal=2026-11)
+    let (status, diary_day) = send_get(&app, "/diary/?date=2026-11-28", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(diary_day.contains("朝の日記"));
+    assert!(diary_day.contains("Axum で全文検索"));
+    assert!(diary_day.contains("夜の追記"));
+
+    let (status, diary_tag) = send_get(&app, "/diary/?tag=%E6%97%A5%E8%A8%98", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(diary_tag.contains("朝の日記"));
+    assert!(diary_tag.contains("夜の追記"));
+    assert!(!diary_tag.contains("Axum で全文検索"));
+
+    let (status, cal_html) = send_get(&app, "/?cal=2026-11", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cal_html.contains("<span>2026年11月</span>"));
+    assert!(cal_html.contains("<a href=\"/diary/?date=2026-11-28\">28</a>"));
+
+    // 5. 既存記事のフォーム編集 (?entry=...) が別記事を壊さず更新できる
+    let (status, edit_form) = send_get(&app, "/_admin/diary?entry=2026-11-28-axum-search", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(edit_form.contains("Axum で全文検索"));
+    assert!(edit_form.contains("name='existing_stem' value='2026-11-28-axum-search'"));
+
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/diary",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("existing_stem", "2026-11-28-axum-search"),
+            ("date", "2026-11-28"),
+            ("slug", "axum-search"),
+            ("tags", "Rust, Axum, 検索"),
+            ("title", "Axum で全文検索（更新版）"),
+            ("body", "追記しました。"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/diary/2026-11-28-axum-search.html");
+    let (_, updated_page) = send_get(&app, "/diary/2026-11-28-axum-search.html", None).await;
+    assert!(updated_page.contains("Axum で全文検索（更新版）"));
+    assert!(updated_page.contains("追記しました。"));
 }

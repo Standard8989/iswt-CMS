@@ -21,17 +21,29 @@ use tower_cookies::Cookies;
 use crate::{
     AppState,
     auth::{AdminSession, current_session, require_admin, verify_csrf},
+    blog::{
+        CalendarQuery, DiarySlugPart, extract_diary_date_from_stem, extract_diary_slug_suffix,
+        extract_tags_from_markdown, format_tags_comment, parse_diary_slug_part, parse_tags,
+        parse_year_month, render_page_meta_bar, render_tags_html, split_diary_meta_and_body,
+        strip_leading_h1_and_tag_comments,
+    },
     render::{
-        DEFAULT_LEFT_MARKDOWN, DEFAULT_RIGHT_MARKDOWN, LayoutPage, escape_html, extract_title,
-        render_layout, render_markdown_with_widgets, render_message_page,
+        DEFAULT_LEFT_MARKDOWN, DEFAULT_RIGHT_MARKDOWN, LayoutPage, WidgetContext, escape_html,
+        extract_title, render_layout, render_layout_for_month, render_markdown_with_widgets,
+        render_message_page,
     },
 };
 
-/// 左ペイン「最近の更新」や右ペイン「ページ一覧」で使うページ要約情報。
+/// サイト内の各 Markdown 記事・ページの要約＆検索・カレンダー・タグ用メタデータ。
 #[derive(Clone, Debug)]
 pub struct PageSummary {
+    pub slug: String,
     pub url: String,
     pub title: String,
+    pub tags: Vec<String>,
+    /// `content/diary/...` 配下かつ日付付きの記事なら `Some("YYYY-MM-DD")`。
+    pub diary_date: Option<String>,
+    pub body_text: String,
     pub modified: SystemTime,
 }
 
@@ -165,21 +177,35 @@ fn collect_pages_recursive(root: &Path, dir: &Path, out: &mut Vec<PageSummary>) 
         let slug = rel_no_ext.to_string_lossy().replace('\\', "/");
         let url = slug_to_url(&slug);
 
-        let title = fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| extract_title(&s))
-            .unwrap_or_else(|| slug.clone());
+        let body_text = fs::read_to_string(&path).unwrap_or_default();
+        let title = extract_title(&body_text).unwrap_or_else(|| slug.clone());
+        let tags = extract_tags_from_markdown(&body_text);
+        let diary_date = slug
+            .strip_prefix("diary/")
+            .and_then(extract_diary_date_from_stem);
         let modified = entry
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
 
         out.push(PageSummary {
+            slug,
             url,
             title,
+            tags,
+            diary_date,
+            body_text,
             modified,
         });
     }
+}
+
+#[derive(Deserialize)]
+pub struct DiaryIndexQuery {
+    pub date: Option<String>,
+    pub tag: Option<String>,
+    pub month: Option<String>,
+    pub cal: Option<String>,
 }
 
 // ------------------------------------------------------------------
@@ -187,9 +213,14 @@ fn collect_pages_recursive(root: &Path, dir: &Path, out: &mut Vec<PageSummary>) 
 // ------------------------------------------------------------------
 
 /// `GET /` — トップページ (`content/index.md`) の描画。
-pub async fn show_index(State(state): State<Arc<AppState>>, cookies: Cookies) -> Response {
+pub async fn show_index(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Query(cal_q): Query<CalendarQuery>,
+) -> Response {
     let session = current_session(&state, &cookies);
-    render_markdown_page(&state, session.as_ref(), "index", false).await
+    let cal_ym = parse_year_month(cal_q.cal.as_deref());
+    render_markdown_page(&state, session.as_ref(), "index", false, cal_ym).await
 }
 
 /// `GET /{*path}` — 個別 Markdown ページ（または `/diary/` 一覧フォールバック）の描画。
@@ -197,10 +228,12 @@ pub async fn show_page(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
     AxumPath(raw_path): AxumPath<String>,
+    Query(query): Query<DiaryIndexQuery>,
 ) -> Response {
     let session = current_session(&state, &cookies);
+    let cal_ym = parse_year_month(query.cal.as_deref());
     let Some(slug) = normalize_slug(&raw_path) else {
-        return render_not_found(&state, session.as_ref(), &raw_path).await;
+        return render_not_found(&state, session.as_ref(), &raw_path, cal_ym).await;
     };
 
     // `/diary` または `/diary/` にアクセスした時、`content/diary/index.md` が無ければ
@@ -208,15 +241,20 @@ pub async fn show_page(
     if (slug == "diary" || slug == "diary/index")
         && resolve_content_file(&state.content_dir, &slug).is_none()
     {
-        return render_diary_index(&state, session.as_ref());
+        return render_diary_index(&state, session.as_ref(), &query, cal_ym);
     }
 
-    render_markdown_page(&state, session.as_ref(), &slug, true).await
+    render_markdown_page(&state, session.as_ref(), &slug, true, cal_ym).await
 }
 
 /// `GET /pagelist`, `GET /pagelist.html` — サイト内ページ一覧の描画。
-pub async fn show_pagelist(State(state): State<Arc<AppState>>, cookies: Cookies) -> Response {
+pub async fn show_pagelist(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Query(cal_q): Query<CalendarQuery>,
+) -> Response {
     let session = current_session(&state, &cookies);
+    let cal_ym = parse_year_month(cal_q.cal.as_deref());
     let pages = collect_pages(&state.content_dir);
     let mut body = String::from("<h1>ページ一覧</h1>\n<ul>\n");
     for page in &pages {
@@ -228,7 +266,7 @@ pub async fn show_pagelist(State(state): State<Arc<AppState>>, cookies: Cookies)
     }
     body.push_str("</ul>\n");
 
-    render_layout(
+    render_layout_for_month(
         &state,
         LayoutPage {
             page_title: "ページ一覧",
@@ -238,6 +276,7 @@ pub async fn show_pagelist(State(state): State<Arc<AppState>>, cookies: Cookies)
             session: session.as_ref(),
             edit_slug: None,
         },
+        cal_ym,
     )
 }
 
@@ -246,9 +285,10 @@ async fn render_markdown_page(
     session: Option<&AdminSession>,
     slug: &str,
     show_breadcrumbs: bool,
+    cal_ym: Option<(i32, u32)>,
 ) -> Response {
     let Some(md_path) = resolve_content_file(&state.content_dir, slug) else {
-        return render_not_found(state, session, slug).await;
+        return render_not_found(state, session, slug, cal_ym).await;
     };
 
     let Ok(markdown) = fs::read_to_string(&md_path) else {
@@ -257,8 +297,24 @@ async fn render_markdown_page(
 
     let page_title = extract_title(&markdown).unwrap_or_else(|| slug.to_string());
     let all_pages = collect_pages(&state.content_dir);
-    let content_html = render_markdown_with_widgets(&markdown, &all_pages);
-    render_layout(
+    let ctx = WidgetContext {
+        pages: &all_pages,
+        calendar_ym: cal_ym,
+    };
+
+    let tags = extract_tags_from_markdown(&markdown);
+    let diary_stem = slug.strip_prefix("diary/");
+    let diary_date = diary_stem.and_then(extract_diary_date_from_stem);
+    let meta_bar = render_page_meta_bar(
+        diary_date.as_deref(),
+        &tags,
+        if session.is_some() { diary_stem } else { None },
+    );
+
+    let mut content_html = meta_bar;
+    content_html.push_str(&render_markdown_with_widgets(&markdown, &ctx));
+
+    render_layout_for_month(
         state,
         LayoutPage {
             page_title: &page_title,
@@ -268,6 +324,7 @@ async fn render_markdown_page(
             session,
             edit_slug: Some(slug),
         },
+        cal_ym,
     )
 }
 
@@ -275,6 +332,7 @@ async fn render_not_found(
     state: &AppState,
     session: Option<&AdminSession>,
     label: &str,
+    cal_ym: Option<(i32, u32)>,
 ) -> Response {
     let mut body = format!(
         "<div class='entry'>\n<h2>404 Not Found</h2>\n<p>ページ <code>{}</code> が見つかりませんでした。</p>\n",
@@ -292,7 +350,7 @@ async fn render_not_found(
     }
     body.push_str("</div>\n");
 
-    render_layout(
+    render_layout_for_month(
         state,
         LayoutPage {
             page_title: "Not Found",
@@ -302,57 +360,112 @@ async fn render_not_found(
             session,
             edit_slug: None,
         },
+        cal_ym,
     )
 }
 
-/// `content/diary/*.md` を日付（ファイル名）降順で並べて `div.entry` 枠で表示する日記まとめページ。
-fn render_diary_index(state: &AppState, session: Option<&AdminSession>) -> Response {
-    let diary_dir = state.content_dir.join("diary");
-    let mut files: Vec<(String, PathBuf)> = fs::read_dir(&diary_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                return None;
+/// `content/diary/*.md` を日付降順・同日内は更新順で並べて `div.entry` 枠で表示するブログ／日記一覧ページ。
+fn render_diary_index(
+    state: &AppState,
+    session: Option<&AdminSession>,
+    query: &DiaryIndexQuery,
+    cal_ym: Option<(i32, u32)>,
+) -> Response {
+    let all_pages = collect_pages(&state.content_dir);
+    let date_filter = query.date.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let month_filter = query.month.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let tag_filter = query.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let mut entries: Vec<&PageSummary> = all_pages
+        .iter()
+        .filter(|p| p.slug.starts_with("diary/") && p.slug != "diary/index")
+        .filter(|p| {
+            if let Some(d) = date_filter
+                && p.diary_date.as_deref() != Some(d)
+            {
+                return false;
             }
-            let stem = path.file_stem()?.to_string_lossy().to_string();
-            if stem == "index" || stem.starts_with('.') {
-                return None;
+            if let Some(m) = month_filter
+                && !p.diary_date.as_deref().is_some_and(|d| d.starts_with(m))
+            {
+                return false;
             }
-            Some((stem, path))
+            if let Some(tag) = tag_filter
+                && !p.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+            {
+                return false;
+            }
+            true
         })
         .collect();
 
-    // `YYYY-MM-DD` 形式を新しい日付順に並べる。
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by(|a, b| {
+        b.diary_date
+            .cmp(&a.diary_date)
+            .then_with(|| b.modified.cmp(&a.modified))
+            .then_with(|| b.slug.cmp(&a.slug))
+    });
 
-    let mut body = String::from("<h1>日記</h1>\n");
+    let ctx = WidgetContext {
+        pages: &all_pages,
+        calendar_ym: cal_ym,
+    };
+
+    let mut body = String::from("<h1>日記・技術メモ</h1>\n");
     if session.is_some() {
-        body.push_str("<p><a href=\"/_admin/diary\">今日の日記を書く</a></p>\n");
+        body.push_str("<p><a href=\"/_admin/diary\">新しい記事を書く</a></p>\n");
     }
-    if files.is_empty() {
-        body.push_str("<p>まだ日記エントリはありません。</p>\n");
+
+    let mut filters = Vec::new();
+    if let Some(d) = date_filter {
+        filters.push(format!("日付: {}", escape_html(d)));
+    }
+    if let Some(m) = month_filter {
+        filters.push(format!("月: {}", escape_html(m)));
+    }
+    if let Some(t) = tag_filter {
+        filters.push(format!("タグ: {}", escape_html(t)));
+    }
+    if !filters.is_empty() {
+        body.push_str(&format!(
+            "<p>絞り込み中（{}） — <a href=\"/diary/\">すべて表示</a></p>\n",
+            filters.join(" / ")
+        ));
+    }
+
+    // 日記ページ内でもタグからすぐ絞り込めるように一覧を軽く出す。
+    let diary_only: Vec<PageSummary> = all_pages
+        .iter()
+        .filter(|p| p.slug.starts_with("diary/") && p.slug != "diary/index")
+        .cloned()
+        .collect();
+    if !diary_only.is_empty() {
+        body.push_str(&render_tags_html(&diary_only));
+    }
+
+    if entries.is_empty() {
+        body.push_str("<p>該当する日記・記事はまだありません。</p>\n");
     } else {
-        let all_pages = collect_pages(&state.content_dir);
-        for (stem, path) in files.iter().take(20) {
-            let Ok(md) = fs::read_to_string(path) else {
-                continue;
-            };
-            let title = extract_title(&md).unwrap_or_else(|| stem.clone());
-            let entry_html = render_markdown_with_widgets(&md, &all_pages);
+        for page in entries.iter().take(20) {
+            let stem = page.slug.strip_prefix("diary/");
+            let meta = render_page_meta_bar(
+                page.diary_date.as_deref(),
+                &page.tags,
+                if session.is_some() { stem } else { None },
+            );
+            let clean_body = strip_leading_h1_and_tag_comments(&page.body_text);
+            let entry_html = render_markdown_with_widgets(&clean_body, &ctx);
             body.push_str(&format!(
-                "<div class='entry'>\n<h2><a href=\"/diary/{}.html\">{}</a></h2>\n{}\n</div>\n",
-                escape_html(stem),
-                escape_html(&title),
+                "<div class='entry'>\n<h2><a href=\"{}\">{}</a></h2>\n{}\n{}\n</div>\n",
+                escape_html(&page.url),
+                escape_html(&page.title),
+                meta,
                 entry_html
             ));
         }
     }
 
-    render_layout(
+    render_layout_for_month(
         state,
         LayoutPage {
             page_title: "日記",
@@ -362,6 +475,7 @@ fn render_diary_index(state: &AppState, session: Option<&AdminSession>) -> Respo
             session,
             edit_slug: None,
         },
+        cal_ym,
     )
 }
 
@@ -391,13 +505,17 @@ pub struct DeletePageForm {
 
 #[derive(Deserialize)]
 pub struct DiaryQuery {
-    date: Option<String>,
+    pub entry: Option<String>,
+    pub date: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct DiarySaveForm {
     csrf_token: String,
     date: String,
+    slug: Option<String>,
+    tags: Option<String>,
+    existing_stem: Option<String>,
     title: String,
     body: String,
 }
@@ -474,8 +592,10 @@ fn render_editor_page(
         "<p><label for='markdown'>本文 (Markdown):</label><br>\n\
          <textarea id='markdown' name='markdown' class='editor'>{}</textarea><br>\n\
          <small>差し込みタグ: <code>{{{{recent}}}}</code> / <code>{{{{recent:10}}}}</code>（最近の更新）、\
-         <code>{{{{pagelist}}}}</code>（ページ一覧）、\
-         <code>{{{{moecounter}}}}</code> / <code>{{{{moecounter:名前:rule34}}}}</code>（カウンター。通常の <code>![counter](URL)</code> も可）</small></p>\n\
+         <code>{{{{pagelist}}}}</code>（ページ一覧）、<code>{{{{calendar}}}}</code>（月間カレンダー）、\
+         <code>{{{{tags}}}}</code>（タグ一覧）、<code>{{{{search}}}}</code>（検索窓）、\
+         <code>{{{{moecounter}}}}</code> / <code>{{{{moecounter:名前:rule34}}}}</code>（カウンター）<br>\
+         記事にタグを付けたい場合は <code>&lt;!-- tags: Rust, メモ --&gt;</code> の行を入れます。</small></p>\n\
          <p><input type='submit' value='保存する'></p>\n\
          </form>\n",
         escape_html(markdown)
@@ -734,7 +854,40 @@ fn cleanup_empty_parents(mut dir: Option<&Path>, root: &Path) {
     }
 }
 
-/// `GET /_admin/diary` — 簡易日記投稿フォーム（`content/diary/YYYY-MM-DD.md`）。
+struct DiaryFormView<'a> {
+    status: StatusCode,
+    date: &'a str,
+    slug_part: &'a str,
+    existing_stem: Option<&'a str>,
+    title: &'a str,
+    tags: &'a str,
+    body_text: &'a str,
+    error_msg: Option<&'a str>,
+}
+
+fn is_safe_diary_stem(stem: &str) -> bool {
+    extract_diary_date_from_stem(stem).is_some()
+        && !stem.contains(['/', '\\', '.'])
+        && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn resolve_next_diary_stem(diary_dir: &Path, date: &str) -> String {
+    if !diary_dir.join(format!("{date}.md")).exists() {
+        return date.to_string();
+    }
+    for n in 2..=999 {
+        let candidate = format!("{date}-{n}");
+        if !diary_dir.join(format!("{candidate}.md")).exists() {
+            return candidate;
+        }
+    }
+    format!("{date}-{}", Local::now().format("%H%M%S"))
+}
+
+/// `GET /_admin/diary` — 技術ブログ／日記の投稿・編集フォーム。
+///
+/// - `?entry=YYYY-MM-DD-slug` が指定されていれば既存記事を編集モードで開く。
+/// - 指定が無ければ新規投稿モードとして開き、タグ初期値に `日記` を入れる。
 pub async fn show_diary_form(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
@@ -745,6 +898,35 @@ pub async fn show_diary_form(
         Err(redir) => return redir.into_response(),
     };
 
+    if let Some(entry_stem) = query
+        .entry
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_diary_stem(s))
+    {
+        let target = state.content_dir.join("diary").join(format!("{entry_stem}.md"));
+        if let Ok(md) = fs::read_to_string(&target) {
+            let date = extract_diary_date_from_stem(entry_stem)
+                .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
+            let slug_part = extract_diary_slug_suffix(entry_stem);
+            let (title, tags, body_text) = split_diary_meta_and_body(&md, &date);
+            return render_diary_html(
+                &state,
+                &session,
+                &DiaryFormView {
+                    status: StatusCode::OK,
+                    date: &date,
+                    slug_part: &slug_part,
+                    existing_stem: Some(entry_stem),
+                    title: &title,
+                    tags: &tags,
+                    body_text: &body_text,
+                    error_msg: None,
+                },
+            );
+        }
+    }
+
     let date = query
         .date
         .as_deref()
@@ -752,16 +934,23 @@ pub async fn show_diary_form(
         .map(ToString::to_string)
         .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
 
-    let existing_md = fs::read_to_string(state.content_dir.join("diary").join(format!("{date}.md"))).ok();
-    let (title, body_text) = match existing_md {
-        Some(ref md) => split_diary_title_and_body(md, &date),
-        None => (format!("{date} の日記"), String::new()),
-    };
-
-    render_diary_html(&state, &session, StatusCode::OK, &date, &title, &body_text, None)
+    render_diary_html(
+        &state,
+        &session,
+        &DiaryFormView {
+            status: StatusCode::OK,
+            date: &date,
+            slug_part: "",
+            existing_stem: None,
+            title: "",
+            tags: "日記",
+            body_text: "",
+            error_msg: None,
+        },
+    )
 }
 
-/// `POST /_admin/diary` — 日記エントリを `content/diary/YYYY-MM-DD.md` へアトミック保存する。
+/// `POST /_admin/diary` — 技術ブログ／日記エントリを `content/diary/*.md` へアトミック保存する。
 pub async fn post_save_diary(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
@@ -782,15 +971,90 @@ pub async fn post_save_diary(
     }
 
     let date = form.date.trim();
+    let slug_raw = form.slug.as_deref().unwrap_or("").trim();
+    let tags_raw = form.tags.as_deref().unwrap_or("");
+    let existing_stem = form
+        .existing_stem
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(old) = existing_stem
+        && !is_safe_diary_stem(old)
+    {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::BAD_REQUEST,
+            "不正な記事指定",
+            "編集対象の日記スラッグが無効です。",
+        );
+    }
+
     if !is_valid_diary_date(date) {
         return render_diary_html(
             &state,
             &session,
-            StatusCode::BAD_REQUEST,
-            date,
-            &form.title,
-            &form.body,
-            Some("日付は YYYY-MM-DD 形式で入力してください。"),
+            &DiaryFormView {
+                status: StatusCode::BAD_REQUEST,
+                date,
+                slug_part: slug_raw,
+                existing_stem,
+                title: &form.title,
+                tags: tags_raw,
+                body_text: &form.body,
+                error_msg: Some("日付は YYYY-MM-DD 形式で入力してください。"),
+            },
+        );
+    }
+
+    let diary_dir = state.content_dir.join("diary");
+    let target_stem = match parse_diary_slug_part(slug_raw) {
+        DiarySlugPart::Invalid => {
+            return render_diary_html(
+                &state,
+                &session,
+                &DiaryFormView {
+                    status: StatusCode::BAD_REQUEST,
+                    date,
+                    slug_part: slug_raw,
+                    existing_stem,
+                    title: &form.title,
+                    tags: tags_raw,
+                    body_text: &form.body,
+                    error_msg: Some("スラッグは半角英数字とハイフン・アンダースコアのみ（64文字以内）で入力してください。"),
+                },
+            );
+        }
+        DiarySlugPart::Valid(part) => format!("{date}-{part}"),
+        DiarySlugPart::Empty => match existing_stem {
+            Some(old) if extract_diary_date_from_stem(old).as_deref() == Some(date) => {
+                // 編集時かつ日付変更なしなら、意図せず上書きしない限り元のステム（または日付単体）を使う。
+                if extract_diary_slug_suffix(old).is_empty() {
+                    old.to_string()
+                } else {
+                    date.to_string()
+                }
+            }
+            _ => resolve_next_diary_stem(&diary_dir, date),
+        },
+    };
+
+    let target = diary_dir.join(format!("{target_stem}.md"));
+    if existing_stem != Some(target_stem.as_str()) && target.exists() {
+        return render_diary_html(
+            &state,
+            &session,
+            &DiaryFormView {
+                status: StatusCode::BAD_REQUEST,
+                date,
+                slug_part: slug_raw,
+                existing_stem,
+                title: &form.title,
+                tags: tags_raw,
+                body_text: &form.body,
+                error_msg: Some("同じ日付・スラッグの記事がすでに存在します。別のスラッグを入力してください。"),
+            },
         );
     }
 
@@ -800,67 +1064,112 @@ pub async fn post_save_diary(
     } else {
         clean_title.to_string()
     };
+    let parsed_tags = parse_tags(tags_raw);
+    let tag_comment = format_tags_comment(&parsed_tags);
     let clean_body = form.body.replace("\r\n", "\n");
-    let markdown = normalize_markdown_newlines(&format!("# {heading}\n\n{clean_body}"));
+    let raw_doc = if tag_comment.is_empty() {
+        format!("# {heading}\n\n{clean_body}")
+    } else {
+        format!("# {heading}\n{tag_comment}\n\n{clean_body}")
+    };
+    let markdown = normalize_markdown_newlines(&raw_doc);
 
-    let target = state.content_dir.join("diary").join(format!("{date}.md"));
     if let Err(err) = write_atomic(&target, markdown.as_bytes()) {
         return render_diary_html(
             &state,
             &session,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            date,
-            &form.title,
-            &form.body,
-            Some(&format!("保存に失敗しました: {err}")),
+            &DiaryFormView {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                date,
+                slug_part: slug_raw,
+                existing_stem,
+                title: &form.title,
+                tags: tags_raw,
+                body_text: &form.body,
+                error_msg: Some(&format!("保存に失敗しました: {err}")),
+            },
         );
     }
 
-    Redirect::to(&format!("/diary/{date}.html")).into_response()
+    // 日付やスラッグを変えて別ファイル名へ保存した場合は旧ファイルを掃除する。
+    if let Some(old) = existing_stem
+        && old != target_stem
+    {
+        let _ = fs::remove_file(diary_dir.join(format!("{old}.md")));
+    }
+
+    Redirect::to(&format!("/diary/{target_stem}.html")).into_response()
 }
 
 fn render_diary_html(
     state: &AppState,
     session: &AdminSession,
-    status: StatusCode,
-    date: &str,
-    title: &str,
-    body_text: &str,
-    error_msg: Option<&str>,
+    view: &DiaryFormView<'_>,
 ) -> Response {
-    let mut html = String::from("<div class='entry'>\n<h2>簡易日記を書く</h2>\n");
-    if let Some(err) = error_msg {
+    let heading = if view.existing_stem.is_some() {
+        "記事を編集する"
+    } else {
+        "技術メモ・日記を書く"
+    };
+    let mut html = format!("<div class='entry'>\n<h2>{heading}</h2>\n");
+    if let Some(err) = view.error_msg {
         html.push_str(&format!(
             "<div class='notice error'>{}</div>\n",
             escape_html(err)
         ));
     }
+
+    let existing_hidden = view
+        .existing_stem
+        .map(|s| {
+            format!(
+                "<input type='hidden' name='existing_stem' value='{}'>\n",
+                escape_html(s)
+            )
+        })
+        .unwrap_or_default();
+
     html.push_str(&format!(
         "<form class='cms-form' method='post' action='/_admin/diary'>\n\
          <input type='hidden' name='csrf_token' value='{}'>\n\
+         {existing_hidden}\
          <p><label for='date'>日付 (YYYY-MM-DD):</label><br>\n\
          <input id='date' name='date' type='date' value='{}' required></p>\n\
+         <p><label for='slug'>記事識別スラッグ (任意・同日複数投稿用):</label><br>\n\
+         <input id='slug' name='slug' type='text' size='32' value='{}' placeholder='例: axum-memo (空欄なら日付のみ／自動連番)'></p>\n\
          <p><label for='title'>タイトル:</label><br>\n\
-         <input id='title' name='title' type='text' size='48' value='{}'></p>\n\
+         <input id='title' name='title' type='text' size='48' value='{}' placeholder='例: Axum で検索を作った話'></p>\n\
+         <p><label for='tags'>タグ (カンマ区切り):</label><br>\n\
+         <input id='tags' name='tags' type='text' size='48' value='{}' placeholder='例: 日記, Rust, Axum'></p>\n\
          <p><label for='body'>本文 (Markdown):</label><br>\n\
          <textarea id='body' name='body' class='editor'>{}</textarea></p>\n\
-         <p><input type='submit' value='日記を保存する'></p>\n\
-         </form>\n\
-         <p><a href='/diary/'>日記一覧を見る</a></p>\n\
-         </div>\n",
+         <p><input type='submit' value='保存する'></p>\n\
+         </form>\n",
         escape_html(&session.csrf_token),
-        escape_html(date),
-        escape_html(title),
-        escape_html(body_text),
+        escape_html(view.date),
+        escape_html(view.slug_part),
+        escape_html(view.title),
+        escape_html(view.tags),
+        escape_html(view.body_text),
     ));
+
+    if let Some(stem) = view.existing_stem {
+        html.push_str(&format!(
+            "<p><a href='/diary/{}.html'>記事を見る</a> | <a href='/_admin/edit/diary/{}'>Markdown 直接編集・削除</a> | <a href='/diary/'>記事一覧</a></p>\n</div>\n",
+            escape_html(stem),
+            escape_html(stem)
+        ));
+    } else {
+        html.push_str("<p><a href='/diary/'>記事一覧を見る</a></p>\n</div>\n");
+    }
 
     render_layout(
         state,
         LayoutPage {
-            page_title: "簡易日記を書く",
+            page_title: heading,
             content_html: &html,
             show_breadcrumbs: true,
-            status,
+            status: view.status,
             session: Some(session),
             edit_slug: None,
         },
@@ -870,19 +1179,6 @@ fn render_diary_html(
 /// `YYYY-MM-DD` 形式の妥当な日付文字列かどうかを確認する。
 pub fn is_valid_diary_date(s: &str) -> bool {
     chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").is_ok()
-}
-
-fn split_diary_title_and_body(markdown: &str, fallback_date: &str) -> (String, String) {
-    let normalized = markdown.replace("\r\n", "\n");
-    let mut lines = normalized.lines();
-    if let Some(first) = lines.next()
-        && let Some(title) = first.trim().strip_prefix("# ")
-    {
-        let rest: Vec<&str> = lines.collect();
-        let body = rest.join("\n").trim_start_matches('\n').to_string();
-        return (title.trim().to_string(), body);
-    }
-    (format!("{fallback_date} の日記"), normalized)
 }
 
 fn normalize_markdown_newlines(raw: &str) -> String {

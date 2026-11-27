@@ -12,20 +12,34 @@ use pulldown_cmark::{Options, Parser, html};
 use crate::{
     AppState,
     auth::AdminSession,
+    blog::{collect_tag_counts, render_calendar_html, render_search_box_html, render_tags_html},
     content::{PageSummary, collect_pages},
 };
+
+/// `render_markdown_with_widgets` へ渡す描画コンテキスト。
+pub struct WidgetContext<'a> {
+    pub pages: &'a [PageSummary],
+    pub calendar_ym: Option<(i32, u32)>,
+}
 
 /// 左ペイン (`content/menu.md`) が未作成の時に使うデフォルト Markdown。
 pub const DEFAULT_LEFT_MARKDOWN: &str = "\
 ### メニュー\n\n\
 - [トップページ](/)\n\
 - [日記](/diary/)\n\
+- [検索](/search)\n\
 - [ページ一覧](/pagelist.html)\n\n\
+### サイト内検索\n\n\
+{{search}}\n\n\
 ### 最近の更新\n\n\
 {{recent}}\n";
 
 /// 右ペイン (`content/right.md`) が未作成の時に使うデフォルト Markdown。
 pub const DEFAULT_RIGHT_MARKDOWN: &str = "\
+### カレンダー\n\n\
+{{calendar}}\n\n\
+### タグ\n\n\
+{{tags}}\n\n\
 ### ページ一覧\n\n\
 {{pagelist}}\n";
 
@@ -47,13 +61,26 @@ pub struct LayoutPage<'a> {
 
 /// `minijinja` を使って共通テンプレート (`templates/layout.html`) をレンダリングし、HTTP レスポンスにする。
 pub fn render_layout(state: &AppState, page: LayoutPage<'_>) -> Response {
+    render_layout_for_month(state, page, None)
+}
+
+/// カレンダーの表示年月 (`?cal=YYYY-MM`) を指定して共通テンプレートをレンダリングする。
+pub fn render_layout_for_month(
+    state: &AppState,
+    page: LayoutPage<'_>,
+    calendar_ym: Option<(i32, u32)>,
+) -> Response {
     // 開発中に `layout.html` を編集したら即反映されるよう、今はリクエスト毎に読み込んでいる。
     let Ok(template_src) = fs::read_to_string(&state.template_path) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Missing layout.html").into_response();
     };
 
-    // 左右ペインおよび `{{recent}}` / `{{pagelist}}` で使う全ページ一覧を収集する。
+    // 左右ペインおよび `{{recent}}` / `{{pagelist}}` / `{{calendar}}` 等で使う全ページ一覧を収集する。
     let all_pages = collect_pages(&state.content_dir);
+    let widget_ctx = WidgetContext {
+        pages: &all_pages,
+        calendar_ym,
+    };
 
     // 左ペイン (`content/menu.md`) と右ペイン (`content/right.md`) をまるごと Markdown＋ウィジェットで描画。
     // `.unwrap_or_else(...)` はファイルが無い／読めない時だけデフォルト文字列を作る遅延フォールバック。
@@ -62,8 +89,8 @@ pub fn render_layout(state: &AppState, page: LayoutPage<'_>) -> Response {
     let right_md = fs::read_to_string(state.content_dir.join("right.md"))
         .unwrap_or_else(|_| DEFAULT_RIGHT_MARKDOWN.to_string());
 
-    let left_html = render_markdown_with_widgets(&left_md, &all_pages);
-    let right_html = render_markdown_with_widgets(&right_md, &all_pages);
+    let left_html = render_markdown_with_widgets(&left_md, &widget_ctx);
+    let right_html = render_markdown_with_widgets(&right_md, &widget_ctx);
 
     let mut env = Environment::new();
     if env.add_template("layout.html", &template_src).is_err() {
@@ -152,12 +179,12 @@ pub fn extract_title(markdown: &str) -> Option<String> {
     None
 }
 
-/// Markdown 本文中の独自差し込みタグ (`{{recent}}`, `{{pagelist}}`, `{{moecounter}}`) を展開しつつ HTML 化する。
+/// Markdown 本文中の独自差し込みタグ (`{{recent}}`, `{{pagelist}}`, `{{calendar}}`, `{{tags}}`, `{{search}}`, `{{moecounter}}`) を展開しつつ HTML 化する。
 ///
 /// - コードブロック (```` ``` ```` / `~~~`) の中身は例示コードとしてそのまま残し、置換しない。
 /// - `{{...}}` の単独行をブロックとして切り出してから前後の Markdown を `pulldown-cmark` に渡すため、
 ///   `<p><div>...</div></p>` のような不正な HTML 入れ子が起きない。
-pub fn render_markdown_with_widgets(markdown: &str, pages: &[PageSummary]) -> String {
+pub fn render_markdown_with_widgets(markdown: &str, ctx: &WidgetContext<'_>) -> String {
     let mut out = String::new();
     let mut md_buf = String::new();
     // `Option<char>`: 今フェンス型コードブロック内なら開始記号 (`'`' または `'~'`) を保持する。
@@ -177,7 +204,7 @@ pub fn render_markdown_with_widgets(markdown: &str, pages: &[PageSummary]) -> St
         }
 
         if in_fence.is_none()
-            && let Some(widget_html) = try_render_widget_line(trimmed, pages)
+            && let Some(widget_html) = try_render_widget_line(trimmed, ctx)
         {
             if !md_buf.is_empty() {
                 out.push_str(&render_markdown(&md_buf));
@@ -197,7 +224,7 @@ pub fn render_markdown_with_widgets(markdown: &str, pages: &[PageSummary]) -> St
     out
 }
 
-fn fence_marker(trimmed: &str) -> Option<char> {
+pub(crate) fn fence_marker(trimmed: &str) -> Option<char> {
     if trimmed.starts_with("```") {
         Some('`')
     } else if trimmed.starts_with("~~~") {
@@ -207,7 +234,7 @@ fn fence_marker(trimmed: &str) -> Option<char> {
     }
 }
 
-fn try_render_widget_line(trimmed: &str, pages: &[PageSummary]) -> Option<String> {
+fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<String> {
     // `strip_prefix` / `strip_suffix` は前後の一致文字だけ剥がし、一致しなければ `None` を返す。
     let inner = trimmed.strip_prefix("{{")?.strip_suffix("}}")?.trim();
     let mut parts = inner.split(':').map(str::trim);
@@ -224,15 +251,40 @@ fn try_render_widget_line(trimmed: &str, pages: &[PageSummary]) -> Option<String
                 }
                 None => DEFAULT_RECENT_LIMIT,
             };
-            // `&pages[..limit]` はスライス（C++ の `std::span` / C# の `ReadOnlySpan` 相当）で先頭 N 件だけ借りる。
-            let limit = count.min(pages.len());
-            Some(render_page_links(&pages[..limit]))
+            // `&ctx.pages[..limit]` はスライス（C++ の `std::span` / C# の `ReadOnlySpan` 相当）で先頭 N 件だけ借りる。
+            let limit = count.min(ctx.pages.len());
+            Some(render_page_links(&ctx.pages[..limit]))
         }
         "pagelist" => {
             if parts.next().is_some() {
                 return None;
             }
-            Some(render_page_links(pages))
+            Some(render_page_links(ctx.pages))
+        }
+        "calendar" => {
+            let ym = match parts.next() {
+                Some(raw) => {
+                    if parts.next().is_some() {
+                        return None;
+                    }
+                    Some(crate::blog::parse_year_month(Some(raw))?)
+                }
+                None => ctx.calendar_ym,
+            };
+            Some(render_calendar_html(ctx.pages, ym))
+        }
+        "tags" => {
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(render_tags_html(ctx.pages))
+        }
+        "search" => {
+            if parts.next().is_some() {
+                return None;
+            }
+            let tag_counts = collect_tag_counts(ctx.pages);
+            Some(render_search_box_html(None, None, &tag_counts, true))
         }
         "moecounter" => {
             let name = parts

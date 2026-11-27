@@ -14,6 +14,7 @@
 //!   Axum が HTTP リクエストから必要な要素を自動抽出（Extract）して渡してくれる。
 
 mod auth;
+mod blog;
 mod content;
 mod render;
 mod upload;
@@ -129,8 +130,9 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .layer(middleware::map_response(add_nosniff_header));
 
     Router::new()
-        // 公開ページ（Phase 1 + 日記一覧）
+        // 公開ページ（Phase 1 + 日記一覧 + サイト検索）
         .route("/", get(content::show_index))
+        .route("/search", get(blog::show_search))
         .route("/pagelist", get(content::show_pagelist))
         .route("/pagelist.html", get(content::show_pagelist))
         // 管理者認証（Phase 2）
