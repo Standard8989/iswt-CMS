@@ -21,7 +21,10 @@ use tower_cookies::Cookies;
 use crate::{
     AppState,
     auth::{AdminSession, current_session, require_admin, verify_csrf},
-    render::{LayoutPage, escape_html, extract_title, render_layout, render_markdown, render_message_page},
+    render::{
+        DEFAULT_LEFT_MARKDOWN, DEFAULT_RIGHT_MARKDOWN, LayoutPage, escape_html, extract_title,
+        render_layout, render_markdown_with_widgets, render_message_page,
+    },
 };
 
 /// 左ペイン「最近の更新」や右ペイン「ページ一覧」で使うページ要約情報。
@@ -150,7 +153,9 @@ fn collect_pages_recursive(root: &Path, dir: &Path, out: &mut Vec<PageSummary>) 
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        if path.parent() == Some(root) && (name_str == "menu.md" || name_str == "pagelist.md") {
+        if path.parent() == Some(root)
+            && matches!(name_str.as_ref(), "menu.md" | "right.md" | "pagelist.md")
+        {
             continue;
         }
         let Ok(rel) = path.strip_prefix(root) else {
@@ -251,7 +256,8 @@ async fn render_markdown_page(
     };
 
     let page_title = extract_title(&markdown).unwrap_or_else(|| slug.to_string());
-    let content_html = render_markdown(&markdown);
+    let all_pages = collect_pages(&state.content_dir);
+    let content_html = render_markdown_with_widgets(&markdown, &all_pages);
     render_layout(
         state,
         LayoutPage {
@@ -330,12 +336,13 @@ fn render_diary_index(state: &AppState, session: Option<&AdminSession>) -> Respo
     if files.is_empty() {
         body.push_str("<p>まだ日記エントリはありません。</p>\n");
     } else {
+        let all_pages = collect_pages(&state.content_dir);
         for (stem, path) in files.iter().take(20) {
             let Ok(md) = fs::read_to_string(path) else {
                 continue;
             };
             let title = extract_title(&md).unwrap_or_else(|| stem.clone());
-            let entry_html = render_markdown(&md);
+            let entry_html = render_markdown_with_widgets(&md, &all_pages);
             body.push_str(&format!(
                 "<div class='entry'>\n<h2><a href=\"/diary/{}.html\">{}</a></h2>\n{}\n</div>\n",
                 escape_html(stem),
@@ -395,6 +402,14 @@ pub struct DiarySaveForm {
     body: String,
 }
 
+fn is_sidebar_slug(slug: &str) -> bool {
+    matches!(slug, "menu" | "right")
+}
+
+fn is_protected_slug(slug: &str) -> bool {
+    slug == "index" || is_sidebar_slug(slug)
+}
+
 fn render_editor_page(
     state: &AppState,
     session: &AdminSession,
@@ -405,6 +420,10 @@ fn render_editor_page(
 ) -> Response {
     let heading = if is_new {
         "新規ページ作成".to_string()
+    } else if slug == "menu" {
+        "左ペイン編集 (menu.md)".to_string()
+    } else if slug == "right" {
+        "右ペイン編集 (right.md)".to_string()
     } else {
         format!("ページ編集: {slug}")
     };
@@ -431,25 +450,39 @@ fn render_editor_page(
             escape_html(slug)
         ));
     } else {
+        let preview_url = if is_sidebar_slug(slug) {
+            "/".to_string()
+        } else {
+            slug_to_url(slug)
+        };
+        let preview_label = if is_sidebar_slug(slug) {
+            "トップページで表示を確認"
+        } else {
+            "現在のページを見る"
+        };
         body.push_str(&format!(
             "<input type='hidden' name='slug' value='{}'>\n\
-             <p>対象ファイル: <code>{}</code> (<a href='{}'>現在のページを見る</a>)</p>\n",
+             <p>対象ファイル: <code>{}</code> (<a href='{}'>{}</a>)</p>\n",
             escape_html(slug),
             escape_html(&format!("{slug}.md")),
-            escape_html(&slug_to_url(slug))
+            escape_html(&preview_url),
+            preview_label
         ));
     }
 
     body.push_str(&format!(
         "<p><label for='markdown'>本文 (Markdown):</label><br>\n\
-         <textarea id='markdown' name='markdown' class='editor'>{}</textarea></p>\n\
+         <textarea id='markdown' name='markdown' class='editor'>{}</textarea><br>\n\
+         <small>差し込みタグ: <code>{{{{recent}}}}</code> / <code>{{{{recent:10}}}}</code>（最近の更新）、\
+         <code>{{{{pagelist}}}}</code>（ページ一覧）、\
+         <code>{{{{moecounter}}}}</code> / <code>{{{{moecounter:名前:rule34}}}}</code>（カウンター。通常の <code>![counter](URL)</code> も可）</small></p>\n\
          <p><input type='submit' value='保存する'></p>\n\
          </form>\n",
         escape_html(markdown)
     ));
 
-    // 既存ページ（かつ大切な `index` と `menu` 以外）なら削除フォームを下部に配置する。
-    if !is_new && slug != "index" && slug != "menu" {
+    // 既存ページ（かつ大切な `index`, `menu`, `right` 以外）なら削除フォームを下部に配置する。
+    if !is_new && !is_protected_slug(slug) {
         body.push_str(&format!(
             "<hr>\n<form class='cms-form' method='post' action='/_admin/delete' onsubmit=\"return confirm('本当にこのページを削除しますか？');\">\n\
              <input type='hidden' name='csrf_token' value='{}'>\n\
@@ -534,8 +567,12 @@ async fn show_edit_slug(state: Arc<AppState>, cookies: Cookies, raw_path: String
         );
     };
     let Some(md_path) = resolve_content_file(&state.content_dir, &slug) else {
-        // まだ存在しない（例: `menu` が無い等）場合は新規作成と同じく開けるようにする。
-        let initial_md = format!("# {slug}\n\n");
+        // まだ存在しない（例: `menu` や `right` が未作成）場合は、それぞれ既定の雛形を開けるようにする。
+        let initial_md = match slug.as_str() {
+            "menu" => DEFAULT_LEFT_MARKDOWN.to_string(),
+            "right" => DEFAULT_RIGHT_MARKDOWN.to_string(),
+            _ => format!("# {slug}\n\n"),
+        };
         return render_editor_page(&state, &session, &slug, &initial_md, false, None);
     };
     let Ok(markdown) = fs::read_to_string(&md_path) else {
@@ -611,8 +648,8 @@ pub async fn post_save_page(
         );
     }
 
-    // `menu` は単独ページでも読めるが、トップへ戻るのが自然。通常ページは保存先 URL へリダイレクト。
-    let dest = if slug == "menu" {
+    // `menu` / `right` はサイドバー用なので保存後はトップへ戻る。通常ページは保存先 URL へリダイレクト。
+    let dest = if is_sidebar_slug(&slug) {
         "/".to_string()
     } else {
         slug_to_url(&slug)
@@ -620,7 +657,7 @@ pub async fn post_save_page(
     Redirect::to(&dest).into_response()
 }
 
-/// `POST /_admin/delete` — 指定ページを削除する（`index` と `menu` は誤削除防止のため保護）。
+/// `POST /_admin/delete` — 指定ページを削除する（`index`, `menu`, `right` は誤削除防止のため保護）。
 pub async fn post_delete_page(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
@@ -650,13 +687,13 @@ pub async fn post_delete_page(
         );
     };
 
-    if slug == "index" || slug == "menu" {
+    if is_protected_slug(&slug) {
         return render_message_page(
             &state,
             Some(&session),
             StatusCode::BAD_REQUEST,
             "削除不可",
-            "トップページとメニューは誤削除防止のため削除できません。",
+            "トップページ・左ペイン・右ペインは誤削除防止のため削除できません。",
         );
     }
 

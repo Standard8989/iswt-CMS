@@ -132,6 +132,12 @@ div.recent {
 	margin: 0.2em 0 0.8em 0.2em;
 }
 
+div.cleft p,
+div.cright p,
+div.counter {
+	margin: 0.3em 0 0.8em 0.2em;
+}
+
 div.module {
 	border: 1px solid #44a;
 	margin: 0.3em 0 0.8em;

@@ -3,7 +3,7 @@
 //! 実際のポートを開かずに `tower::ServiceExt::oneshot()` を使って、
 //! ログイン → 署名 Cookie 取得 → CSRF 付き編集・削除・日記・ファイル添付の一連の流れを検証する。
 
-use std::{fs, sync::Arc};
+use std::{fs, sync::Arc, time::SystemTime};
 
 use axum::{
     Router,
@@ -19,8 +19,8 @@ use crate::{
     AppState,
     auth::{AuthState, hash_password, verify_password},
     build_app,
-    content::{is_valid_diary_date, normalize_slug, normalize_writable_slug},
-    render::render_markdown,
+    content::{PageSummary, is_valid_diary_date, normalize_slug, normalize_writable_slug},
+    render::{render_markdown, render_markdown_with_widgets},
     upload::sanitize_upload_filename,
 };
 
@@ -194,6 +194,49 @@ fn markdown_renders_headings_and_links() {
     let html = render_markdown("# 見出し\n\n- [GitHub](https://github.com/)\n");
     assert!(html.contains("<h1>見出し</h1>"));
     assert!(html.contains("href=\"https://github.com/\""));
+}
+
+#[test]
+fn markdown_widgets_expand_recent_pagelist_and_moecounter_safely() {
+    let pages = vec![
+        PageSummary {
+            url: "/".to_string(),
+            title: "トップ".to_string(),
+            modified: SystemTime::UNIX_EPOCH,
+        },
+        PageSummary {
+            url: "/about.html".to_string(),
+            title: "自己紹介".to_string(),
+            modified: SystemTime::UNIX_EPOCH,
+        },
+    ];
+    let md = "\
+### 最近の更新
+{{recent:1}}
+
+### 一覧
+{{pagelist}}
+
+### カウンター
+{{moecounter:my-site:rule34}}
+{{moecounter:bad\"onclick=x:rule34}}
+
+```
+{{recent}}
+{{moecounter}}
+```
+";
+    let html = render_markdown_with_widgets(md, &pages);
+    // `recent:1` は 1 件だけ展開されるため、2 件目 `/about.html` は `pagelist` 側の 1 回だけ登場する
+    assert!(html.contains("<a href=\"/\">トップ</a>"));
+    assert_eq!(html.matches("/about.html").count(), 1);
+    assert!(html.contains("<a href=\"/about.html\">自己紹介</a>"));
+    // `moecounter` は rule34 テーマの img を生成し、不正文字入りは img に展開されず生文字として残る
+    assert!(html.contains("src=\"https://count.getloli.com/@my-site?theme=rule34\""));
+    assert_eq!(html.matches("<img").count(), 1);
+    assert!(html.contains("{{moecounter:bad"));
+    // コードブロック内の `{{recent}}` / `{{moecounter}}` は展開されない
+    assert!(html.contains("<code>{{recent}}\n{{moecounter}}\n</code>"));
 }
 
 #[test]
@@ -503,15 +546,17 @@ async fn security_guards_enforce_rate_limit_upload_allowlist_and_protected_pages
     let (status, _, _) = send_request(&app, bad_req).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // 2. index / menu の削除と既存ページへの新規上書きは拒否される
-    let (status, _, _) = send_form_post(
-        &app,
-        "/_admin/delete",
-        Some(&cookie),
-        &[("csrf_token", &csrf), ("slug", "index")],
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // 2. index / menu / right の削除と既存ページへの新規上書きは拒否される
+    for protected in ["index", "menu", "right"] {
+        let (status, _, _) = send_form_post(
+            &app,
+            "/_admin/delete",
+            Some(&cookie),
+            &[("csrf_token", &csrf), ("slug", protected)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 
     let (status, _, _) = send_form_post(
         &app,
@@ -546,4 +591,62 @@ async fn security_guards_enforce_rate_limit_upload_allowlist_and_protected_pages
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn left_and_right_panes_can_be_edited_and_place_widgets_via_markdown() {
+    let (app, _guard, content_dir) = setup_test_app(true);
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    // 1. まだ right.md が無い状態でも `/_admin/edit/right` は既定雛形で開け、削除フォームは出ない
+    let (status, edit_right_html) = send_get(&app, "/_admin/edit/right", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(edit_right_html.contains("右ペイン編集 (right.md)"));
+    assert!(edit_right_html.contains("{{pagelist}}"));
+    assert!(!edit_right_html.contains("/_admin/delete"));
+
+    // 2. 右ペインを「最近の更新」＋ MoeCounter (rule34) に書き換えて保存すると `/` に戻る
+    let right_md = "### 右側カスタム\n\n{{recent:2}}\n\n### 訪問者\n\n{{moecounter:test-site:rule34}}\n";
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/save",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("slug", "right"),
+            ("markdown", right_md),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/");
+    assert!(content_dir.join("right.md").is_file());
+
+    // 3. 左ペインも `{{pagelist}}` を含む形へ書き換える
+    let left_md = "### 左メニュー改\n\n- [Home](/)\n\n### 全ページ\n\n{{pagelist}}\n";
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/save",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("slug", "menu"),
+            ("markdown", left_md),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/");
+
+    // 4. トップページで左右の編集内容と rule34 カウンターが反映され、/pagelist.html には right.md が混ざらない
+    let (status, home_html) = send_get(&app, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(home_html.contains("<h3>左メニュー改</h3>"));
+    assert!(home_html.contains("<h3>右側カスタム</h3>"));
+    assert!(home_html.contains("https://count.getloli.com/@test-site?theme=rule34"));
+
+    let (status, list_html) = send_get(&app, "/pagelist.html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!list_html.contains("/right.html"));
+    assert!(!list_html.contains("right.md"));
 }

@@ -29,7 +29,8 @@
 	{% endif %}
 	<a href="/_admin/new">新規ページ</a> |
 	<a href="/_admin/diary">日記を書く</a> |
-	<a href="/_admin/edit/menu">メニュー編集</a> |
+	<a href="/_admin/edit/menu">左ペイン編集</a> |
+	<a href="/_admin/edit/right">右ペイン編集</a> |
 	<a href="/_admin/files">ファイル管理</a> |
 	<form class="inline-form" method="post" action="/_admin/logout">
 		<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -42,15 +43,7 @@
 	<div class="cleft">
 		{# `| safe` フィルタは自動 HTML エスケープを無効化する。
 		   すでに安全な HTML に変換済みの変数にだけ使い、外部ユーザーの生入力には絶対使わない #}
-		{{ menu_html | safe }}
-
-		<h3>最近の更新</h3>
-		<div class="recent">
-			{# ループ構文 {% for 要素 in 配列 %}: PageSummary 由来の url と title を展開 #}
-			{% for page in recent_pages %}
-			<a href="{{ page.url }}">{{ page.title }}</a><br>
-			{% endfor %}
-		</div>
+		{{ left_html | safe }}
 	</div>
 
 	<div class="ccenter">
@@ -58,12 +51,7 @@
 	</div>
 
 	<div class="cright">
-		<h3>ページ一覧</h3>
-		<div class="recent">
-			{% for page in all_pages %}
-			<a href="{{ page.url }}">{{ page.title }}</a><br>
-			{% endfor %}
-		</div>
+		{{ right_html | safe }}
 	</div>
 </div>
 

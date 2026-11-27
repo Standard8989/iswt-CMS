@@ -6,7 +6,7 @@ use axum::{
     http::StatusCode,
     response::{Html, IntoResponse, Response},
 };
-use minijinja::{Environment, Value, context};
+use minijinja::{Environment, context};
 use pulldown_cmark::{Options, Parser, html};
 
 use crate::{
@@ -14,6 +14,25 @@ use crate::{
     auth::AdminSession,
     content::{PageSummary, collect_pages},
 };
+
+/// 左ペイン (`content/menu.md`) が未作成の時に使うデフォルト Markdown。
+pub const DEFAULT_LEFT_MARKDOWN: &str = "\
+### メニュー\n\n\
+- [トップページ](/)\n\
+- [日記](/diary/)\n\
+- [ページ一覧](/pagelist.html)\n\n\
+### 最近の更新\n\n\
+{{recent}}\n";
+
+/// 右ペイン (`content/right.md`) が未作成の時に使うデフォルト Markdown。
+pub const DEFAULT_RIGHT_MARKDOWN: &str = "\
+### ページ一覧\n\n\
+{{pagelist}}\n";
+
+const DEFAULT_RECENT_LIMIT: usize = 10;
+const MAX_RECENT_LIMIT: usize = 100;
+const DEFAULT_COUNTER_NAME: &str = "standard-dev";
+const DEFAULT_COUNTER_THEME: &str = "rule34";
 
 /// テンプレート (`templates/layout.html`) へ渡すページ描画用の設定一式。
 pub struct LayoutPage<'a> {
@@ -33,18 +52,18 @@ pub fn render_layout(state: &AppState, page: LayoutPage<'_>) -> Response {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Missing layout.html").into_response();
     };
 
-    // 左ペイン用の `content/menu.md` を HTML 化（`.map()` は成功時だけ変換、`.unwrap_or_default()` で失敗時は空文字列 `""`）。
-    let menu_html = fs::read_to_string(state.content_dir.join("menu.md"))
-        .map(|s| render_markdown(&s))
-        .unwrap_or_default();
-
-    // `minijinja` へ渡すデータ（`Value`）を組み立てる。
-    // - `|p: &PageSummary| ...` はクロージャ（C# の `p => ...`）。
-    // - `context!(キー => 値)` マクロで、構造体にシリアライズ用属性を付けずにテンプレート用の辞書を作れる。
+    // 左右ペインおよび `{{recent}}` / `{{pagelist}}` で使う全ページ一覧を収集する。
     let all_pages = collect_pages(&state.content_dir);
-    let to_ctx = |p: &PageSummary| context!(url => p.url.as_str(), title => p.title.as_str());
-    let recent_ctx: Vec<Value> = all_pages.iter().take(10).map(to_ctx).collect();
-    let all_ctx: Vec<Value> = all_pages.iter().map(to_ctx).collect();
+
+    // 左ペイン (`content/menu.md`) と右ペイン (`content/right.md`) をまるごと Markdown＋ウィジェットで描画。
+    // `.unwrap_or_else(...)` はファイルが無い／読めない時だけデフォルト文字列を作る遅延フォールバック。
+    let left_md = fs::read_to_string(state.content_dir.join("menu.md"))
+        .unwrap_or_else(|_| DEFAULT_LEFT_MARKDOWN.to_string());
+    let right_md = fs::read_to_string(state.content_dir.join("right.md"))
+        .unwrap_or_else(|_| DEFAULT_RIGHT_MARKDOWN.to_string());
+
+    let left_html = render_markdown_with_widgets(&left_md, &all_pages);
+    let right_html = render_markdown_with_widgets(&right_md, &all_pages);
 
     let mut env = Environment::new();
     if env.add_template("layout.html", &template_src).is_err() {
@@ -72,10 +91,9 @@ pub fn render_layout(state: &AppState, page: LayoutPage<'_>) -> Response {
         author => state.author.as_str(),
         page_title => page.page_title,
         show_breadcrumbs => page.show_breadcrumbs,
-        menu_html => menu_html,
+        left_html => left_html,
+        right_html => right_html,
         content_html => page.content_html,
-        recent_pages => recent_ctx,
-        all_pages => all_ctx,
         is_logged_in => is_logged_in,
         csrf_token => csrf_token,
         edit_url => edit_url,
@@ -132,6 +150,134 @@ pub fn extract_title(markdown: &str) -> Option<String> {
         break;
     }
     None
+}
+
+/// Markdown 本文中の独自差し込みタグ (`{{recent}}`, `{{pagelist}}`, `{{moecounter}}`) を展開しつつ HTML 化する。
+///
+/// - コードブロック (```` ``` ```` / `~~~`) の中身は例示コードとしてそのまま残し、置換しない。
+/// - `{{...}}` の単独行をブロックとして切り出してから前後の Markdown を `pulldown-cmark` に渡すため、
+///   `<p><div>...</div></p>` のような不正な HTML 入れ子が起きない。
+pub fn render_markdown_with_widgets(markdown: &str, pages: &[PageSummary]) -> String {
+    let mut out = String::new();
+    let mut md_buf = String::new();
+    // `Option<char>`: 今フェンス型コードブロック内なら開始記号 (`'`' または `'~'`) を保持する。
+    let mut in_fence: Option<char> = None;
+
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if let Some(marker) = fence_marker(trimmed) {
+            in_fence = match in_fence {
+                Some(open) if open == marker => None,
+                Some(open) => Some(open),
+                None => Some(marker),
+            };
+            md_buf.push_str(line);
+            md_buf.push('\n');
+            continue;
+        }
+
+        if in_fence.is_none()
+            && let Some(widget_html) = try_render_widget_line(trimmed, pages)
+        {
+            if !md_buf.is_empty() {
+                out.push_str(&render_markdown(&md_buf));
+                md_buf.clear();
+            }
+            out.push_str(&widget_html);
+            continue;
+        }
+
+        md_buf.push_str(line);
+        md_buf.push('\n');
+    }
+
+    if !md_buf.is_empty() {
+        out.push_str(&render_markdown(&md_buf));
+    }
+    out
+}
+
+fn fence_marker(trimmed: &str) -> Option<char> {
+    if trimmed.starts_with("```") {
+        Some('`')
+    } else if trimmed.starts_with("~~~") {
+        Some('~')
+    } else {
+        None
+    }
+}
+
+fn try_render_widget_line(trimmed: &str, pages: &[PageSummary]) -> Option<String> {
+    // `strip_prefix` / `strip_suffix` は前後の一致文字だけ剥がし、一致しなければ `None` を返す。
+    let inner = trimmed.strip_prefix("{{")?.strip_suffix("}}")?.trim();
+    let mut parts = inner.split(':').map(str::trim);
+    let kind = parts.next()?;
+
+    match kind {
+        "recent" => {
+            let count = match parts.next() {
+                Some(raw) => {
+                    if parts.next().is_some() {
+                        return None;
+                    }
+                    raw.parse::<usize>().ok()?.clamp(1, MAX_RECENT_LIMIT)
+                }
+                None => DEFAULT_RECENT_LIMIT,
+            };
+            // `&pages[..limit]` はスライス（C++ の `std::span` / C# の `ReadOnlySpan` 相当）で先頭 N 件だけ借りる。
+            let limit = count.min(pages.len());
+            Some(render_page_links(&pages[..limit]))
+        }
+        "pagelist" => {
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(render_page_links(pages))
+        }
+        "moecounter" => {
+            let name = parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_COUNTER_NAME);
+            let theme = parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_COUNTER_THEME);
+            if parts.next().is_some() {
+                return None;
+            }
+            if !is_safe_counter_token(name) || !is_safe_counter_token(theme) {
+                return None;
+            }
+            Some(format!(
+                "<div class=\"counter\"><img src=\"https://count.getloli.com/@{}?theme={}\" alt=\"アクセスカウンター\"></div>\n",
+                escape_html(name),
+                escape_html(theme)
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn render_page_links(pages: &[PageSummary]) -> String {
+    let mut html = String::from("<div class=\"recent\">\n");
+    for page in pages {
+        html.push_str(&format!(
+            "<a href=\"{}\">{}</a><br>\n",
+            escape_html(&page.url),
+            escape_html(&page.title)
+        ));
+    }
+    html.push_str("</div>\n");
+    html
+}
+
+fn is_safe_counter_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 64
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// `pulldown-cmark` で Markdown 文字列を HTML 文字列に変換する。
