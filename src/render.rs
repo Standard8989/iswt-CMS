@@ -249,9 +249,11 @@ fn try_render_widget_line(trimmed: &str, pages: &[PageSummary]) -> Option<String
             if !is_safe_counter_token(name) || !is_safe_counter_token(theme) {
                 return None;
             }
-            // `iswt-CMS` は白背景 (`#fff`) 固定のため、OS がダークモードでも自動減光しないよう `darkmode=0` を明示する。
+            // 1. `iswt-CMS` は白背景 (`#fff`) 固定のため、OS がダークモードでも自動減光しないよう `darkmode=0` を明示する。
+            // 2. `Moe-Counter` は GIF アニメーションを埋め込んだ SVG を返すが、ブラウザの `<img>` タグでは
+            //    SVG 内の GIF アニメが止まることがあるため `<object type="image/svg+xml">` で埋め込む。
             Some(format!(
-                "<div class=\"counter\"><img src=\"https://count.getloli.com/@{}?theme={}&amp;darkmode=0\" alt=\"アクセスカウンター\"></div>\n",
+                "<div class=\"counter\"><object type=\"image/svg+xml\" data=\"https://count.getloli.com/@{}?theme={}&amp;darkmode=0\" aria-label=\"アクセスカウンター\">アクセスカウンター</object></div>\n",
                 escape_html(name),
                 escape_html(theme)
             ))

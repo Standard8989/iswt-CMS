@@ -231,9 +231,9 @@ fn markdown_widgets_expand_recent_pagelist_and_moecounter_safely() {
     assert!(html.contains("<a href=\"/\">トップ</a>"));
     assert_eq!(html.matches("/about.html").count(), 1);
     assert!(html.contains("<a href=\"/about.html\">自己紹介</a>"));
-    // `moecounter` は rule34 テーマ＋darkmode=0 の img を生成し、不正文字入りは img に展開されず生文字として残る
-    assert!(html.contains("src=\"https://count.getloli.com/@my-site?theme=rule34&amp;darkmode=0\""));
-    assert_eq!(html.matches("<img").count(), 1);
+    // `moecounter` は rule34 テーマ＋darkmode=0 の `<object>` を生成し、不正文字入りは展開されず生文字として残る
+    assert!(html.contains("<object type=\"image/svg+xml\" data=\"https://count.getloli.com/@my-site?theme=rule34&amp;darkmode=0\""));
+    assert_eq!(html.matches("<object ").count(), 1);
     assert!(html.contains("{{moecounter:bad"));
     // コードブロック内の `{{recent}}` / `{{moecounter}}` は展開されない
     assert!(html.contains("<code>{{recent}}\n{{moecounter}}\n</code>"));
