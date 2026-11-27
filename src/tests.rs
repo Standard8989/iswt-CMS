@@ -979,6 +979,18 @@ fn base64_and_counter_theme_svg_rendering_work() {
     let themed = render_counter_svg(dir.path(), "rule34", 7, 3);
     assert!(themed.contains("width=\"36\" height=\"24\" viewBox=\"0 0 36 24\""));
     assert_eq!(themed.matches("data:image/gif;base64,").count(), 3);
+
+    // 3. `_start.png` / `_end.png` を持つテーマ (`capoo-2` 等) も前後に結合される
+    let mut fake_png = Vec::from(*b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+    fake_png.extend_from_slice(&10u32.to_be_bytes());
+    fake_png.extend_from_slice(&20u32.to_be_bytes());
+    fake_png.extend_from_slice(&[8, 6, 0, 0, 0]);
+    fs::write(theme_dir.join("_start.png"), &fake_png).unwrap();
+    fs::write(theme_dir.join("_end.png"), &fake_png).unwrap();
+
+    let framed = render_counter_svg(dir.path(), "rule34", 7, 3);
+    assert!(framed.contains("width=\"56\" height=\"24\" viewBox=\"0 0 56 24\""));
+    assert_eq!(framed.matches("data:image/png;base64,").count(), 2);
 }
 
 #[tokio::test]

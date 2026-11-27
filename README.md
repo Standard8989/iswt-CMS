@@ -15,6 +15,7 @@ Kukiki-（Perl CGI）から移行するために作成中の、Rust 製軽量 CM
 - `templates/layout.html` — 3ペイン HTML テンプレート（`minijinja`）
 - `static/styles/homepage.css` — 2000年代 `binzume.net` 準拠のレトロ 3ペイン CSS
 - `static/data/` — アップロード画像・添付ファイル保存先（`.gitignore` 対象）
+- `static/counter/` — カウンター用テーマ画像配置先（`.gitignore` 対象。`0..9.{gif,png}` と任意の `_start`/`_end` に対応、未配置時は内蔵レトロ SVG を描画）
 - `content/` — Markdown（`.md`）記事データ（`.gitignore` 対象。初期雛形は `content.example/`）
 - `content.example/` — 初回セットアップ用の記事・左右ペイン見本
 
@@ -46,3 +47,18 @@ cargo run
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+## ライセンス・クレジット
+
+### ソフトウェア本体 (`iswt-CMS`)
+
+- 本リポジトリのソースコード・テンプレート・独自 CSS は **[MIT License](./LICENSE)** のもとで公開しています（`Copyright (c) 2026 Standard8989`）。
+- 依存 Rust クレートはすべて許容型ライセンス（`MIT` / `Apache-2.0` / `BSD-2-Clause` / `BSD-3-Clause` / `BSL-1.0` / `Unicode-3.0` / `Unlicense`）のみを使用しています。
+
+### 第三者参考・テーマ素材に関する注意
+
+- **レイアウト参考**: 2000 年代後半の `binzume.net`（`binzume/kukiki-` 系）のシンプル 3 ペイン構成・配色を参考にしていますが、HTML テンプレート・CSS・Rust バックエンドはすべて本プロジェクトで新規に実装しています。
+- **アクセスカウンター機能・テーマ互換**: [journey-ad/Moe-Counter](https://github.com/journey-ad/Moe-Counter)（コード本体は MIT License）のテーマディレクトリ形式（`0..9.{gif,png}`, `_start`, `_end`）と互換性があります。
+  - **重要**: 本家 `Moe-Counter` の README に **`MIT License, excluding all themes`** と明記されている通り、**各テーマ画像ファイル自体は MIT ライセンスの対象外**（`A-SOUL_Official`, `moebooru`, `gelbooru.com`, `Icons8` および各 booru サイト・原作者に権利が帰属）です。
+  - そのため、本リポジトリには第三者のテーマ画像を同梱せず `.gitignore`（`/static/counter`）で管理外としています。画像未配置時は本プロジェクト内蔵のレトロデジタル SVG カウンターが動作します。
+  - 公開サイト上でサードパーティ製テーマを利用する場合は、原作者クレジットの明記および利用対象・年齢制限（NSFW テーマ等）に十分ご配慮ください。

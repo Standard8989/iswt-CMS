@@ -2,6 +2,7 @@
 name = "iswt-cms"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Lightweight personal homepage, Wiki, and future BBS CMS in Rust"
 
 [dependencies]

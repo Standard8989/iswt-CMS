@@ -215,7 +215,29 @@ struct DigitAsset {
     b64: String,
 }
 
-fn load_theme_digits(themes_dir: &Path, theme: &str) -> Option<Vec<DigitAsset>> {
+struct ThemeAssets {
+    start: Option<DigitAsset>,
+    digits: Vec<DigitAsset>,
+    end: Option<DigitAsset>,
+}
+
+fn load_single_asset(theme_dir: &Path, stem: &str) -> Option<DigitAsset> {
+    for (ext, mime) in [("gif", "image/gif"), ("png", "image/png")] {
+        let path = theme_dir.join(format!("{stem}.{ext}"));
+        if let Ok(bytes) = fs::read(&path) {
+            let (w, h) = parse_image_dimensions(&bytes, ext).unwrap_or((45, 100));
+            return Some(DigitAsset {
+                mime,
+                width: w,
+                height: h,
+                b64: base64_encode(&bytes),
+            });
+        }
+    }
+    None
+}
+
+fn load_theme_assets(themes_dir: &Path, theme: &str) -> Option<ThemeAssets> {
     let theme_dir = themes_dir.join(theme);
     if !theme_dir.is_dir() {
         return None;
@@ -223,23 +245,11 @@ fn load_theme_digits(themes_dir: &Path, theme: &str) -> Option<Vec<DigitAsset>> 
 
     let mut digits = Vec::with_capacity(10);
     for d in 0..=9 {
-        let mut loaded = None;
-        for (ext, mime) in [("gif", "image/gif"), ("png", "image/png")] {
-            let path = theme_dir.join(format!("{d}.{ext}"));
-            if let Ok(bytes) = fs::read(&path) {
-                let (w, h) = parse_image_dimensions(&bytes, ext).unwrap_or((45, 100));
-                loaded = Some(DigitAsset {
-                    mime,
-                    width: w,
-                    height: h,
-                    b64: base64_encode(&bytes),
-                });
-                break;
-            }
-        }
-        digits.push(loaded?);
+        digits.push(load_single_asset(&theme_dir, &d.to_string())?);
     }
-    Some(digits)
+    let start = load_single_asset(&theme_dir, "_start");
+    let end = load_single_asset(&theme_dir, "_end");
+    Some(ThemeAssets { start, digits, end })
 }
 
 fn parse_image_dimensions(bytes: &[u8], ext: &str) -> Option<(u32, u32)> {
@@ -267,24 +277,33 @@ fn parse_image_dimensions(bytes: &[u8], ext: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// 外部テーマ画像 (`static/counter/<theme>/0..9.{gif,png}`) があればそれを使ったアニメーション SVG を、
-/// 無ければ 2000 年代風のレトロデジタル SVG カウンターを生成する。
+/// 外部テーマ画像 (`static/counter/<theme>/0..9.{gif,png}` および任意の `_start`/`_end`) があれば
+/// アニメーション対応 SVG を、無ければ 2000 年代風のレトロデジタル SVG カウンターを生成する。
 pub fn render_counter_svg(themes_dir: &Path, theme: &str, count: u64, padding: usize) -> String {
     let text = format!("{count:0>padding$}");
 
-    if let Some(assets) = load_theme_digits(themes_dir, theme) {
+    if let Some(assets) = load_theme_assets(themes_dir, theme) {
         let mut x = 0u32;
         let mut max_h = 1u32;
         let mut images = String::new();
-        for ch in text.chars() {
-            let idx = ch.to_digit(10).unwrap_or(0) as usize;
-            let asset = &assets[idx];
+        let mut push_asset = |asset: &DigitAsset| {
             images.push_str(&format!(
                 "  <image x=\"{x}\" y=\"0\" width=\"{}\" height=\"{}\" xlink:href=\"data:{};base64,{}\" />\n",
                 asset.width, asset.height, asset.mime, asset.b64
             ));
             x += asset.width;
             max_h = max_h.max(asset.height);
+        };
+
+        if let Some(ref start) = assets.start {
+            push_asset(start);
+        }
+        for ch in text.chars() {
+            let idx = ch.to_digit(10).unwrap_or(0) as usize;
+            push_asset(&assets.digits[idx]);
+        }
+        if let Some(ref end) = assets.end {
+            push_asset(end);
         }
         let total_w = x.max(1);
         return format!(
