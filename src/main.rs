@@ -1,13 +1,25 @@
+//! `iswt-CMS` Web サーバー本体（Phase 1: 静的 Markdown 配信・3ペインレイアウト）。
+//!
+//! 全体は主に次の 5 つの外部クレート（ライブラリ）を組み合わせて動いている:
+//! - `tokio`: 非同期 I/O ランタイム（C# の Task ランタイムをマクロで用意するイメージ）
+//! - `axum`: HTTP ルーティング、リクエスト抽出（Extractor）、レスポンス生成
+//! - `tower-http`: `ServeDir` による静的ファイル（CSS など）配信
+//! - `pulldown-cmark`: Markdown 文字列 → HTML 文字列への変換
+//! - `minijinja`: `templates/layout.html` へのデータ差し込み
+
 use std::{
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
+    // `Arc` (Atomic Reference Counted) はスレッド安全な共有スマートポインタ（C++ の `std::shared_ptr` 相当）。
+    // Axum の各リクエスト処理は複数スレッドに跨って並列実行されうるため、共有状態は `Arc` で包む。
     sync::Arc,
     time::SystemTime,
 };
 
 use axum::{
     Router,
+    // `std::path::Path` と名前が衝突するため、`axum::extract::Path` は `AxumPath` に改名して import。
     extract::{Path as AxumPath, State},
     http::StatusCode,
     response::{Html, IntoResponse, Response},
@@ -17,6 +29,9 @@ use minijinja::{Environment, Value, context};
 use pulldown_cmark::{Options, Parser, html};
 use tower_http::services::ServeDir;
 
+/// アプリケーション全体で共有する読み取り専用の設定・状態。
+/// `#[derive(Clone)]` は複製トレイトの自動生成だが、`Arc<AppState>` で包んで使う場合、
+/// リクエストごとの複製はポインタの参照カウント加算だけで済み、中の `String` 等はコピーされない。
 #[derive(Clone)]
 struct AppState {
     site_title: String,
@@ -26,6 +41,7 @@ struct AppState {
     template_path: PathBuf,
 }
 
+/// 左ペイン「最近の更新」や右ペイン「ページ一覧」で使うページ要約情報。
 #[derive(Clone, Debug)]
 struct PageSummary {
     url: String,
@@ -33,13 +49,18 @@ struct PageSummary {
     modified: SystemTime,
 }
 
+/// `#[tokio::main]` マクロにより、この `async fn main()` を駆動するための
+/// Tokio マルチスレッド非同期ランタイムの初期化コードがコンパイル時に自動展開される。
 #[tokio::main]
 async fn main() {
+    // 環境変数 `PORT` を読み、未設定や数値変換失敗時は既定値 3000 を使う。
+    // `Result`/`Option` を `.ok()`・`.and_then()`・`.unwrap_or()` で連鎖処理する Rust の定石。
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3000);
 
+    // サイト設定とディレクトリパスを `Arc` で包んでスレッド間共有できるようにする。
     let state = Arc::new(AppState {
         site_title: "Standard".to_string(),
         site_comment: "Standard's homepage".to_string(),
@@ -48,17 +69,25 @@ async fn main() {
         template_path: PathBuf::from("templates/layout.html"),
     });
 
+    // Axum のルーティング定義。固定パスがワイルドカード `/{*path}` より優先して評価される。
     let app = Router::new()
+        // `get(ハンドラ関数)` で GET リクエストを紐付ける。
         .route("/", get(show_index))
         .route("/pagelist", get(show_pagelist))
         .route("/pagelist.html", get(show_pagelist))
+        // Axum 0.8 以降のワイルドカード構文 `{*path}`（0.7 以前は `/*path` だった）。
+        // `/` に続く任意の階層（例: `dev/note.html`）を丸ごとキャプチャする。
         .route("/{*path}", get(show_page))
+        // `nest_service`: `/styles/...` 以下の配信を `tower_http` の `ServeDir` に丸ごと委譲する。
+        // `ServeDir` はディレクトリトラバーサル防止や Content-Type 判定を自動で行う。
         .nest_service("/styles", ServeDir::new("static/styles"))
+        // すべてのハンドラから `State<Arc<AppState>>` として参照できるよう状態を紐付ける。
         .with_state(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     println!("iswt-CMS listening on http://{addr}/");
 
+    // Tokio の非同期 TCP リスナーでポートを開き、Axum サーバーを起動して待ち受ける。
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind TCP listener");
@@ -67,24 +96,37 @@ async fn main() {
         .expect("server error");
 }
 
+/// トップページ (`GET /`) 用ハンドラ。
+///
+/// Axum の「Extractor（抽出器）」機能により、引数に `State(state): State<Arc<AppState>>` と
+/// 書くだけで、`with_state` に登録した `Arc<AppState>` が自動的に取り出されて渡される。
+/// 戻り値 `Response` は HTTP ステータス・ヘッダ・ボディをまとめた統一レスポンス型。
 async fn show_index(State(state): State<Arc<AppState>>) -> Response {
     render_markdown_page(&state, "index", false).await
 }
 
+/// 個別ページ (`GET /{*path}`) 用ハンドラ。
+///
+/// 引数を並べるだけで複数の Extractor を使える:
+/// - `State(...)`: 共有状態を取り出す
+/// - `AxumPath(raw_path)`: URL の `{*path}` にマッチした文字列を取り出す（タプル構造体の分解）
 async fn show_page(
     State(state): State<Arc<AppState>>,
     AxumPath(raw_path): AxumPath<String>,
 ) -> Response {
+    // `let Some(x) = ... else { return ...; }` は値が無い場合に即早期リターンする Rust の構文。
     let Some(slug) = normalize_slug(&raw_path) else {
         return render_not_found(&state, &raw_path).await;
     };
     render_markdown_page(&state, &slug, true).await
 }
 
+/// ページ一覧 (`GET /pagelist`, `GET /pagelist.html`) 用ハンドラ。
 async fn show_pagelist(State(state): State<Arc<AppState>>) -> Response {
     let pages = collect_pages(&state.content_dir);
     let mut body = String::from("<h1>ページ一覧</h1>\n<ul>\n");
     for page in &pages {
+        // タイトルや URL に `<` や `"` 等が含まれていても崩れないよう HTML エスケープする。
         body.push_str(&format!(
             "  <li><a href=\"{}\">{}</a></li>\n",
             escape_html(&page.url),
@@ -96,6 +138,7 @@ async fn show_pagelist(State(state): State<Arc<AppState>>) -> Response {
     render_layout(&state, "ページ一覧", &body, true, StatusCode::OK)
 }
 
+/// 指定スラッグに対応する Markdown ファイルを探して読み込み、HTML 化してレスポンスを返す。
 async fn render_markdown_page(
     state: &AppState,
     slug: &str,
@@ -106,6 +149,7 @@ async fn render_markdown_page(
     };
 
     let Ok(markdown) = fs::read_to_string(&md_path) else {
+        // `(StatusCode, &str)` のタプルは `IntoResponse` を実装しており、そのまま HTTP 500 応答になる。
         return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read page").into_response();
     };
 
@@ -114,6 +158,7 @@ async fn render_markdown_page(
     render_layout(state, &page_title, &content_html, show_breadcrumbs, StatusCode::OK)
 }
 
+/// 404 Not Found ページを 3 ペインレイアウト付きで生成する。
 async fn render_not_found(state: &AppState, label: &str) -> Response {
     let body = format!(
         "<div class='entry'>\n<h2>404 Not Found</h2>\n<p>ページ <code>{}</code> が見つかりませんでした。</p>\n</div>\n",
@@ -122,6 +167,7 @@ async fn render_not_found(state: &AppState, label: &str) -> Response {
     render_layout(state, "Not Found", &body, true, StatusCode::NOT_FOUND)
 }
 
+/// `minijinja` を使って共通テンプレート (`templates/layout.html`) をレンダリングし、HTTP レスポンスにする。
 fn render_layout(
     state: &AppState,
     page_title: &str,
@@ -129,19 +175,25 @@ fn render_layout(
     show_breadcrumbs: bool,
     status: StatusCode,
 ) -> Response {
+    // 開発中に `layout.html` を編集したら即反映されるよう、今はリクエスト毎に読み込んでいる。
     let Ok(template_src) = fs::read_to_string(&state.template_path) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Missing layout.html").into_response();
     };
 
+    // 左ペイン用の `content/menu.md` を HTML 化（ファイルが無くても空文字で継続）。
     let menu_html = fs::read_to_string(state.content_dir.join("menu.md"))
         .map(|s| render_markdown(&s))
         .unwrap_or_default();
 
+    // `minijinja` へ渡すデータ（`Value`）を組み立てる。
+    // `context!(キー => 値)` マクロを使うと、構造体にシリアライズ用マクロを付けなくても
+    // その場でテンプレート変数の辞書を作れる（`|p|` は Rust のクロージャ／ラムダ式）。
     let all_pages = collect_pages(&state.content_dir);
     let to_ctx = |p: &PageSummary| context!(url => p.url.as_str(), title => p.title.as_str());
     let recent_ctx: Vec<Value> = all_pages.iter().take(10).map(to_ctx).collect();
     let all_ctx: Vec<Value> = all_pages.iter().map(to_ctx).collect();
 
+    // `Environment` は MiniJinja のテンプレート管理本体（設定・テンプレート群を保持する）。
     let mut env = Environment::new();
     if env.add_template("layout.html", &template_src).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Invalid template syntax").into_response();
@@ -150,6 +202,7 @@ fn render_layout(
         return (StatusCode::INTERNAL_SERVER_ERROR, "Template lookup failed").into_response();
     };
 
+    // テンプレート内の `{{ ... }}` や `{% ... %}` に変数を流し込んで HTML 文字列を生成。
     let rendered = tmpl.render(context!(
         site_title => state.site_title.as_str(),
         site_comment => state.site_comment.as_str(),
@@ -163,6 +216,8 @@ fn render_layout(
     ));
 
     match rendered {
+        // `(StatusCode, Html<String>).into_response()` により、指定ステータスコードかつ
+        // `Content-Type: text/html; charset=utf-8` 付きのレスポンスへ自動変換される。
         Ok(html) => (status, Html(html)).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -172,7 +227,9 @@ fn render_layout(
     }
 }
 
-/// Normalizes a request path into a safe content slug, blocking traversal.
+/// リクエストパスを安全なコンテンツスラッグへ正規化し、パストラバーサル等を遮断する。
+///
+/// 例: `"about.html"` -> `Some("about")`, `"dev/"` -> `Some("dev/index")`, `"../etc"` -> `None`
 fn normalize_slug(raw: &str) -> Option<String> {
     let trimmed = raw.trim_start_matches('/');
     if trimmed.is_empty() {
@@ -187,9 +244,11 @@ fn normalize_slug(raw: &str) -> Option<String> {
 
     let mut parts = Vec::new();
     for seg in without_suffix.split('/') {
+        // 空セグメント（`a//b`）、相対参照（`.` / `..`）、ドット始まり隠しファイル（`.env` 等）を拒否。
         if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
             return None;
         }
+        // Windows 区切り文字、NUL バイト、ドライブレターやスキーム風コロンを拒否。
         if seg.contains('\\') || seg.contains('\0') || seg.contains(':') {
             return None;
         }
@@ -205,6 +264,7 @@ fn normalize_slug(raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// スラッグに対応する `.md` ファイルの実パスを解決する（`{slug}.md` 優先、無ければ `{slug}/index.md`）。
 fn resolve_content_file(content_dir: &Path, slug: &str) -> Option<PathBuf> {
     let direct = content_dir.join(format!("{slug}.md"));
     if direct.is_file() {
@@ -217,13 +277,16 @@ fn resolve_content_file(content_dir: &Path, slug: &str) -> Option<PathBuf> {
     None
 }
 
+/// `content_dir` 配下の全ページを収集し、更新日時の新しい順（同時刻なら URL 昇順）で返す。
 fn collect_pages(content_dir: &Path) -> Vec<PageSummary> {
     let mut out = Vec::new();
     collect_pages_recursive(content_dir, content_dir, &mut out);
+    // `b` と `a` を逆にして `cmp` することで降順（新しい順）になる。
     out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.url.cmp(&b.url)));
     out
 }
 
+/// `collect_pages` の再帰探索本体（`menu.md` と `pagelist.md` は一覧対象から除外）。
 fn collect_pages_recursive(root: &Path, dir: &Path, out: &mut Vec<PageSummary>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -242,6 +305,7 @@ fn collect_pages_recursive(root: &Path, dir: &Path, out: &mut Vec<PageSummary>) 
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
+        // ルート直下の `menu.md`（左メニュー用）と `pagelist.md`（専用ルート扱い）は一覧から除外。
         if path.parent() == Some(root) && (name_str == "menu.md" || name_str == "pagelist.md") {
             continue;
         }
@@ -275,6 +339,7 @@ fn collect_pages_recursive(root: &Path, dir: &Path, out: &mut Vec<PageSummary>) 
     }
 }
 
+/// Markdown 先頭の最初の非空行が `# タイトル` であれば、その文字列をページタイトルとして抽出する。
 fn extract_title(markdown: &str) -> Option<String> {
     for line in markdown.lines() {
         let trimmed = line.trim();
@@ -289,18 +354,25 @@ fn extract_title(markdown: &str) -> Option<String> {
     None
 }
 
+/// `pulldown-cmark` で Markdown 文字列を HTML 文字列に変換する。
+///
+/// Note: `pulldown-cmark` は Markdown 中の生 HTML タグをそのまま出力する仕様のため、
+/// 信頼できない投稿（将来の BBS 等）を扱う際は `ammonia` クレート等でのサニタイズが必要になる。
 fn render_markdown(markdown: &str) -> String {
     let mut opts = Options::empty();
+    // GitHub Flavored Markdown 相当の拡張（表・打ち消し線・チェックボックス付きリスト）を有効化。
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
 
+    // `Parser` はイテレータとして構文イベントを順に生成し、`html::push_html` がそれを HTML 文字列へ書き出す。
     let parser = Parser::new_ext(markdown, opts);
     let mut out = String::new();
     html::push_html(&mut out, parser);
     out
 }
 
+/// HTML 属性値・テキスト向けに特殊文字 5 種をエスケープする（XSS 防止用）。
 fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -316,6 +388,8 @@ fn escape_html(input: &str) -> String {
     out
 }
 
+/// `#[cfg(test)]` は `cargo test` 実行時だけコンパイルされるモジュール属性（本番バイナリには含まれない）。
+/// `use super::*;` により、同一ファイル内の非公開（private）関数もそのままテストできる。
 #[cfg(test)]
 mod tests {
     use super::*;

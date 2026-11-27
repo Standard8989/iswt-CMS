@@ -1,13 +1,16 @@
+{# MiniJinja テンプレート: このカッコ形式はテンプレート側のコメントで、出力 HTML には残らない #}
 <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN">
 <html lang="ja">
 <head>
 	<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<link rel="stylesheet" type="text/css" href="/styles/homepage.css">
+	{# {{ 変数 }} はデフォルトで HTML エスケープされる（XSS 対策） #}
 	<title>{{ page_title }} - {{ site_title }}</title>
 </head>
 <body>
 
+{# 制御構文 {% if ... %}〜{% endif %}: トップページ以外の時だけパンくずリストを表示 #}
 {% if show_breadcrumbs %}
 <div class="navi">
 	<a href="/">{{ site_title }}</a> / {{ page_title }}
@@ -19,10 +22,13 @@
 
 <div class="cwrap">
 	<div class="cleft">
+		{# `| safe` フィルタは自動 HTML エスケープを無効化する。
+		   すでに安全な HTML に変換済みの変数にだけ使い、外部ユーザーの生入力には絶対使わない #}
 		{{ menu_html | safe }}
 
 		<h3>最近の更新</h3>
 		<div class="recent">
+			{# ループ構文 {% for 要素 in 配列 %}: PageSummary 由来の url と title を展開 #}
 			{% for page in recent_pages %}
 			<a href="{{ page.url }}">{{ page.title }}</a><br>
 			{% endfor %}

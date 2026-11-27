@@ -5,8 +5,13 @@ edition = "2024"
 description = "Lightweight personal homepage, Wiki, and future BBS CMS in Rust"
 
 [dependencies]
+# Web フレームワーク（ルーティング、リクエスト抽出、レスポンス生成）
 axum = "0.8"
+# Jinja2 互換の軽量テンプレートエンジン（HTML の枠組みに記事や一覧を差し込む）
 minijinja = "3"
+# CommonMark 準拠の Markdown パーサ（.md を HTML 文字列へ変換）
 pulldown-cmark = "0.13"
+# Rust 標準には無い非同期ランタイム（#[tokio::main]・非同期 TCP 待ち受け等を有効化）
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+# Tower 規格の HTTP ミドルウェア/サービス集（fs 機能で静的ファイル配信 ServeDir を利用）
 tower-http = { version = "0.7", features = ["fs"] }
