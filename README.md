@@ -59,6 +59,6 @@ cargo clippy --all-targets -- -D warnings
 
 - **レイアウト参考**: 2000 年代後半の `binzume.net`（`binzume/kukiki-` 系）のシンプル 3 ペイン構成・配色を参考にしていますが、HTML テンプレート・CSS・Rust バックエンドはすべて本プロジェクトで新規に実装しています。
 - **アクセスカウンター機能・テーマ互換**: [journey-ad/Moe-Counter](https://github.com/journey-ad/Moe-Counter)（コード本体は MIT License）のテーマディレクトリ形式（`0..9.{gif,png}`, `_start`, `_end`）と互換性があります。
-  - **重要**: 本家 `Moe-Counter` の README に **`MIT License, excluding all themes`** と明記されている通り、**各テーマ画像ファイル自体は MIT ライセンスの対象外**（`A-SOUL_Official`, `moebooru`, `gelbooru.com`, `Icons8` および各 booru サイト・原作者に権利が帰属）です。
+  - **重要**: 本家 `Moe-Counter` の README に **`MIT License, excluding all themes`** と明記されている通り、**各テーマ画像ファイル自体は MIT ライセンスの対象外**であり、各キャラクター・イラスト・アイコン等の元の権利者に著作権が帰属します（本家 Credits 欄では参照元・出典として `A-SOUL_Official`, `moebooru`, `gelbooru.com`, `Icons8` 等が挙げられています）。
   - そのため、本リポジトリには第三者のテーマ画像を同梱せず `.gitignore`（`/static/counter`）で管理外としています。画像未配置時は本プロジェクト内蔵のレトロデジタル SVG カウンターが動作します。
   - 公開サイト上でサードパーティ製テーマを利用する場合は、原作者クレジットの明記および利用対象・年齢制限（NSFW テーマ等）に十分ご配慮ください。
