@@ -53,13 +53,14 @@
    - ページ作成・編集・削除（`tempfile::NamedTempFile` 経由のアトミック書き込み、Kukiki の `[...]` バグの無い素直な保存）
    - 画像・添付ファイルアップロード（`static/data/` への安全な保存、ファイル名・拡張子・10MiB 上限検証、`/data/` の `nosniff` 配信）
    - 簡易日記機能（`/_admin/diary` からの `content/diary/YYYY-MM-DD.md` 保存、`/diary/` の日付降順エントリ一覧）
-   - 左右ペイン完全 Markdown 化＆差し込みウィジェット（`content/menu.md`・`content/right.md` 編集、`{{recent}}` / `{{recent:N}}`・`{{pagelist}}`・`{{moecounter:名前:テーマ}}` 展開。現状のカウンターは暫定で外部 `https://count.getloli.com/` の `rule34` テーマを参照）
+   - 左右ペイン完全 Markdown 化＆差し込みウィジェット（`content/menu.md`・`content/right.md` 編集、`{{recent}}` / `{{recent:N}}`・`{{pagelist}}`・`{{calendar}}`・`{{tags}}`・`{{search}}`・`{{moecounter:名前:テーマ}}` 展開）
+   - 自前アクセスカウンター（`src/counter.rs`：`/_counter/{name}.svg`＋`data/counters.json` 永続化・署名付き Cookie `iswt_counted` による 24 時間重複防止・`static/counter/<theme>/0..9.{gif,png}` 対応＆未配置時はレトロデジタル SVG フォールバック）
+   - 技術ブログ向け拡張（同日複数投稿・`<!-- tags: ... -->` タグ・サイト全体横断検索＆論理式パーサ・月間テーブルカレンダー）
    - HTTP ルーティング自動テスト一式（`build_app()` + `tower::ServiceExt::oneshot()`）
-2. **Phase 3: 掲示板（BBS）＆自前拡張（SQLite 導入後）**
+2. **Phase 3: 掲示板（BBS）**
    - `rusqlite`（SQLite）でスレッド・レス管理（同時投稿に強いトランザクション）
    - **`ammonia`** による厳格な HTML サニタイズ / Markdown 無害化（XSS 対策）
    - 連投制限（IP ベースレートリミット）、削除キー機能、レスアンカー等
-   - **自前アクセスカウンター（MoeCounter 自前化・予定メモ）**: 外部 `count.getloli.com` 依存を外し、`iswt-CMS` 内の SQLite カウンタ＋`rule34` 系テーマ素材の SVG 生成エンドポイント（例: `/counter/...`）へ移行する（`src/render.rs` の `{{moecounter}}` 出力先を変えるだけで Markdown 側はそのままで切り替え可能）
 3. **Phase 4: 本番切り替え**
    - `cargo build --release` バイナリを `systemd` サービス化（例: `127.0.0.1:3000`）
    - `/etc/nginx/sites-available/default` を `fcgiwrap` から `proxy_pass http://127.0.0.1:3000;` へ切り替え（Certbot の SSL 設定はそのまま維持）

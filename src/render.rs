@@ -14,6 +14,7 @@ use crate::{
     auth::AdminSession,
     blog::{render_calendar_html, render_search_box_html, render_tags_html},
     content::{PageSummary, collect_pages},
+    counter::is_safe_counter_token,
 };
 
 /// `render_markdown_with_widgets` へ渡す描画コンテキスト。
@@ -300,11 +301,11 @@ fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<Stri
             if !is_safe_counter_token(name) || !is_safe_counter_token(theme) {
                 return None;
             }
-            // 1. `iswt-CMS` は白背景 (`#fff`) 固定のため、OS がダークモードでも自動減光しないよう `darkmode=0` を明示する。
-            // 2. `Moe-Counter` は GIF アニメーションを埋め込んだ SVG を返すが、ブラウザの `<img>` タグでは
-            //    SVG 内の GIF アニメが止まることがあるため `<object type="image/svg+xml">` で埋め込む。
+            // 自前の重複防止付き SVG エンドポイント (`/_counter/{name}.svg`) を呼び出す。
+            // `static/counter/<theme>/0..9.{gif,png}` を置けばアニメーション GIF 埋め込み SVG、
+            // 未配置でもレトロ 2000 年代風デジタル SVG カウンターがそのまま返る。
             Some(format!(
-                "<div class=\"counter\"><object type=\"image/svg+xml\" data=\"https://count.getloli.com/@{}?theme={}&amp;darkmode=0\" aria-label=\"アクセスカウンター\">アクセスカウンター</object></div>\n",
+                "<div class=\"counter\"><object type=\"image/svg+xml\" data=\"/_counter/{}.svg?theme={}\" aria-label=\"アクセスカウンター\">アクセスカウンター</object></div>\n",
                 escape_html(name),
                 escape_html(theme)
             ))
@@ -324,14 +325,6 @@ fn render_page_links(pages: &[PageSummary]) -> String {
     }
     html.push_str("</div>\n");
     html
-}
-
-fn is_safe_counter_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= 64
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// `pulldown-cmark` で Markdown 文字列を HTML 文字列に変換する。

@@ -8,6 +8,7 @@ Kukiki-（Perl CGI）から移行するために作成中の、Rust 製軽量 CM
 - `src/auth.rs` — 管理者認証（`argon2` + `tower-cookies` 署名付き Cookie + CSRF + レート制限）
 - `src/blog.rs` — タグ抽出・サイト全体検索（`/search`）・月間テーブルカレンダー・複数記事支援
 - `src/content.rs` — Markdown 記事の配信・作成・編集・削除・ブログ投稿（`write_atomic` による安全な保存）
+- `src/counter.rs` — 自前アクセスカウンター（`data/counters.json` 永続化・Cookie 重複防止・SVG 生成）
 - `src/upload.rs` — 画像・添付ファイルのアップロード (`multipart`) と `/data/` 管理
 - `src/render.rs` — `pulldown-cmark` 変換・HTML エスケープ・`minijinja` 描画
 - `src/tests.rs` — ユニットテスト＆HTTP ルーティング自動テスト

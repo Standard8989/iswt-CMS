@@ -16,6 +16,7 @@
 mod auth;
 mod blog;
 mod content;
+mod counter;
 mod render;
 mod upload;
 
@@ -40,7 +41,7 @@ use axum::{
 use tower_cookies::CookieManagerLayer;
 use tower_http::services::ServeDir;
 
-use crate::auth::AuthState;
+use crate::{auth::AuthState, counter::CounterState};
 
 /// アプリケーション全体で共有する設定・状態。
 pub struct AppState {
@@ -52,6 +53,7 @@ pub struct AppState {
     pub styles_dir: PathBuf,
     pub data_dir: PathBuf,
     pub auth: AuthState,
+    pub counter: CounterState,
 }
 
 #[tokio::main]
@@ -94,6 +96,11 @@ async fn main() {
             "注意: 管理者パスワードが未設定です。ログインを使う前に `cargo run -- setup` または `ISWT_ADMIN_PASSWORD_HASH` を設定してね。"
         );
     }
+    let counter = CounterState::load(
+        PathBuf::from("data/counters.json"),
+        PathBuf::from("static/counter"),
+        auth.cookie_secure,
+    );
 
     let state = Arc::new(AppState {
         site_title: "Standard".to_string(),
@@ -104,6 +111,7 @@ async fn main() {
         styles_dir: PathBuf::from("static/styles"),
         data_dir: PathBuf::from("static/data"),
         auth,
+        counter,
     });
 
     let app = build_app(state);
@@ -130,9 +138,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .layer(middleware::map_response(add_nosniff_header));
 
     Router::new()
-        // 公開ページ（Phase 1 + 日記一覧 + サイト検索）
+        // 公開ページ（Phase 1 + 日記一覧 + サイト検索 + 自前アクセスカウンター）
         .route("/", get(content::show_index))
         .route("/search", get(blog::show_search))
+        .route("/_counter/{name}", get(counter::serve_counter_svg))
         .route("/pagelist", get(content::show_pagelist))
         .route("/pagelist.html", get(content::show_pagelist))
         // 管理者認証（Phase 2）

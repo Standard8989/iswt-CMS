@@ -21,6 +21,7 @@ use crate::{
     blog::{eval_query, extract_tags_from_markdown, parse_search_query, parse_tags, url_encode},
     build_app,
     content::{PageSummary, is_valid_diary_date, normalize_slug, normalize_writable_slug},
+    counter::{CounterState, base64_encode, render_counter_svg},
     render::{WidgetContext, render_markdown, render_markdown_with_widgets},
     upload::sanitize_upload_filename,
 };
@@ -36,10 +37,12 @@ fn setup_test_app(cookie_secure: bool) -> (Router, TempDir, std::path::PathBuf) 
     let templates_dir = root.join("templates");
     let styles_dir = root.join("static/styles");
     let data_dir = root.join("static/data");
+    let counter_themes_dir = root.join("static/counter");
     fs::create_dir_all(&dev_dir).unwrap();
     fs::create_dir_all(&templates_dir).unwrap();
     fs::create_dir_all(&styles_dir).unwrap();
     fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&counter_themes_dir).unwrap();
 
     fs::write(content_dir.join("index.md"), "# トップページ\n\nこんにちは。\n").unwrap();
     fs::write(content_dir.join("about.md"), "# このサイトについて\n\n紹介文。\n").unwrap();
@@ -50,6 +53,7 @@ fn setup_test_app(cookie_secure: bool) -> (Router, TempDir, std::path::PathBuf) 
 
     let pw_hash = hash_password(TEST_PASSWORD).expect("hash test password");
     let auth = AuthState::new(Some(pw_hash), Key::generate(), cookie_secure);
+    let counter = CounterState::load(root.join("data/counters.json"), counter_themes_dir, cookie_secure);
 
     let state = Arc::new(AppState {
         site_title: "Standard".to_string(),
@@ -60,6 +64,7 @@ fn setup_test_app(cookie_secure: bool) -> (Router, TempDir, std::path::PathBuf) 
         styles_dir,
         data_dir,
         auth,
+        counter,
     });
 
     (build_app(state), dir, content_dir)
@@ -248,8 +253,8 @@ fn markdown_widgets_expand_recent_pagelist_and_moecounter_safely() {
     // `tags` と `search` が展開される
     assert!(html.contains("href=\"/search?tag=Rust\""));
     assert!(html.contains("action=\"/search\""));
-    // `moecounter` は rule34 テーマ＋darkmode=0 の `<object>` を生成し、不正文字入りは展開されず生文字として残る
-    assert!(html.contains("<object type=\"image/svg+xml\" data=\"https://count.getloli.com/@my-site?theme=rule34&amp;darkmode=0\""));
+    // `moecounter` は自前エンドポイント `/_counter/{name}.svg?theme={theme}` の `<object>` を生成し、不正文字入りは展開されず生文字として残る
+    assert!(html.contains("<object type=\"image/svg+xml\" data=\"/_counter/my-site.svg?theme=rule34\""));
     assert_eq!(html.matches("<object ").count(), 1);
     assert!(html.contains("{{moecounter:bad"));
     // コードブロック内の `{{...}}` は展開されない
@@ -673,7 +678,7 @@ async fn left_and_right_panes_can_be_edited_and_place_widgets_via_markdown() {
     assert_eq!(status, StatusCode::OK);
     assert!(home_html.contains("<h3>左メニュー改</h3>"));
     assert!(home_html.contains("<h3>右側カスタム</h3>"));
-    assert!(home_html.contains("https://count.getloli.com/@test-site?theme=rule34&amp;darkmode=0"));
+    assert!(home_html.contains("/_counter/test-site.svg?theme=rule34"));
 
     let (status, list_html) = send_get(&app, "/pagelist.html", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -945,4 +950,84 @@ async fn search_supports_boolean_expressions_and_checkbox_date_filters() {
     assert!(c_and.contains("AxumとWeb"));
     assert!(!c_and.contains("Web日記メモ"));
     assert!(!c_and.contains("古いRust記事"));
+}
+
+#[test]
+fn base64_and_counter_theme_svg_rendering_work() {
+    assert_eq!(base64_encode(b""), "");
+    assert_eq!(base64_encode(b"M"), "TQ==");
+    assert_eq!(base64_encode(b"Ma"), "TWE=");
+    assert_eq!(base64_encode(b"Man"), "TWFu");
+
+    let dir = TempDir::new().unwrap();
+    // 1. テーマ素材未配置時はレトロデジタル SVG フォールバックを返す
+    let retro = render_counter_svg(dir.path(), "rule34", 42, 7);
+    assert!(retro.contains("<title>Counter: 0000042</title>"));
+    assert!(retro.contains("fill=\"#7f9\""));
+
+    // 2. `static/counter/rule34/0..9.gif` があると GIF ヘッダ寸法 (12x24) と Base64 を埋め込んだ SVG になる
+    let theme_dir = dir.path().join("rule34");
+    fs::create_dir_all(&theme_dir).unwrap();
+    let mut fake_gif = Vec::from(*b"GIF89a");
+    fake_gif.extend_from_slice(&12u16.to_le_bytes());
+    fake_gif.extend_from_slice(&24u16.to_le_bytes());
+    fake_gif.extend_from_slice(&[0u8; 4]);
+    for d in 0..=9 {
+        fs::write(theme_dir.join(format!("{d}.gif")), &fake_gif).unwrap();
+    }
+
+    let themed = render_counter_svg(dir.path(), "rule34", 7, 3);
+    assert!(themed.contains("width=\"36\" height=\"24\" viewBox=\"0 0 36 24\""));
+    assert_eq!(themed.matches("data:image/gif;base64,").count(), 3);
+}
+
+#[tokio::test]
+async fn self_hosted_counter_deduplicates_visits_via_cookie_and_persists() {
+    let (app, guard, _) = setup_test_app(true);
+
+    // 1. 初回訪問（Cookie 無し）は 0 -> 1 に増えて署名付き Cookie `iswt_counted` を発行する
+    let req1 = Request::builder()
+        .method("GET")
+        .uri("/_counter/standard-dev.svg?theme=rule34")
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, body1) = send_request(&app, req1).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).unwrap(),
+        "image/svg+xml; charset=utf-8"
+    );
+    assert!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("no-store")
+    );
+    assert!(body1.contains("<title>Counter: 0000001</title>"));
+
+    let mut counted_cookie = None;
+    for val in headers.get_all(header::SET_COOKIE) {
+        let s = val.to_str().unwrap();
+        if s.starts_with("iswt_counted=") {
+            counted_cookie = s.split(';').next().map(ToString::to_string);
+        }
+    }
+    let cookie = counted_cookie.expect("iswt_counted cookie should be set");
+
+    // 2. ページ遷移やリロードで Cookie を持って再アクセスしても 1 のまま増えない
+    let (status, body_revisit) =
+        send_get(&app, "/_counter/standard-dev.svg?theme=rule34", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body_revisit.contains("<title>Counter: 0000001</title>"));
+
+    // 3. 別の新規訪問者（Cookie 無し）が来ると 2 に増え、`data/counters.json` にも保存される
+    let (status, body2) =
+        send_get(&app, "/_counter/standard-dev.svg?theme=rule34", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body2.contains("<title>Counter: 0000002</title>"));
+
+    let saved_json = fs::read_to_string(guard.path().join("data/counters.json")).unwrap();
+    assert!(saved_json.contains("\"standard-dev\": 2"));
 }
