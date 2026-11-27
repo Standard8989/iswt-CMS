@@ -700,6 +700,11 @@ async fn tech_blog_multi_post_tags_full_search_and_calendar_work() {
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
 
+    // 新規ブログ投稿フォームはデフォルトタグ `diary` が入っている
+    let (status, new_diary_html) = send_get(&app, "/_admin/diary", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(new_diary_html.contains("value='diary'"));
+
     // 1. 同じ日 (2026-11-28) に 3 本投稿（空スラッグ→自動連番、および任意スラッグ）
     let (status, _, _) = send_form_post(
         &app,

@@ -595,7 +595,7 @@ fn render_editor_page(
          <code>{{{{pagelist}}}}</code>（ページ一覧）、<code>{{{{calendar}}}}</code>（月間カレンダー）、\
          <code>{{{{tags}}}}</code>（タグ一覧）、<code>{{{{search}}}}</code>（検索窓）、\
          <code>{{{{moecounter}}}}</code> / <code>{{{{moecounter:名前:rule34}}}}</code>（カウンター）<br>\
-         記事にタグを付けたい場合は <code>&lt;!-- tags: Rust, メモ --&gt;</code> の行を入れます。</small></p>\n\
+         記事にタグを付けたい場合は <code>&lt;!-- tags: rust, web --&gt;</code> の行を入れます。</small></p>\n\
          <p><input type='submit' value='保存する'></p>\n\
          </form>\n",
         escape_html(markdown)
@@ -887,7 +887,7 @@ fn resolve_next_diary_stem(diary_dir: &Path, date: &str) -> String {
 /// `GET /_admin/diary` — 技術ブログ／日記の投稿・編集フォーム。
 ///
 /// - `?entry=YYYY-MM-DD-slug` が指定されていれば既存記事を編集モードで開く。
-/// - 指定が無ければ新規投稿モードとして開き、タグ初期値に `日記` を入れる。
+/// - 指定が無ければ新規投稿モードとして開き、タグ初期値に `diary` を入れる。
 pub async fn show_diary_form(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
@@ -943,7 +943,7 @@ pub async fn show_diary_form(
             slug_part: "",
             existing_stem: None,
             title: "",
-            tags: "日記",
+            tags: "diary",
             body_text: "",
             error_msg: None,
         },
@@ -1140,7 +1140,7 @@ fn render_diary_html(
          <p><label for='title'>タイトル:</label><br>\n\
          <input id='title' name='title' type='text' size='48' value='{}' placeholder='例: Axum で検索を作った話'></p>\n\
          <p><label for='tags'>タグ (カンマ区切り):</label><br>\n\
-         <input id='tags' name='tags' type='text' size='48' value='{}' placeholder='例: 日記, Rust, Axum'></p>\n\
+         <input id='tags' name='tags' type='text' size='48' value='{}' placeholder='例: diary, rust, axum'></p>\n\
          <p><label for='body'>本文 (Markdown):</label><br>\n\
          <textarea id='body' name='body' class='editor'>{}</textarea></p>\n\
          <p><input type='submit' value='保存する'></p>\n\

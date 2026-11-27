@@ -367,7 +367,7 @@ pub fn render_page_meta_bar(
 pub fn render_search_box_html() -> String {
     String::from(
         "<form class=\"search-box\" method=\"get\" action=\"/search\">\n\
-         <input type=\"text\" name=\"q\" placeholder=\"サイト内検索 / tag:名\" aria-label=\"サイト内検索\">\n\
+         <input type=\"text\" name=\"q\" placeholder=\"サイト内検索 / tag:rust\" aria-label=\"サイト内検索\">\n\
          <button type=\"submit\">検索</button>\n\
          </form>\n",
     )
@@ -885,7 +885,7 @@ fn render_search_page_form(params: &SearchParams, all_tags: &[(String, usize)]) 
     format!(
         "<form class=\"cms-form search-page-form\" method=\"get\" action=\"/search\">\n\
          <p><label for=\"search-q\">キーワード / 検索式:</label><br>\n\
-         <input id=\"search-q\" type=\"text\" name=\"q\" size=\"46\" value=\"{}\" placeholder=\"例: Rust メモ  または  (tag:Rust OR tag:日記) AND tag:web\"></p>\n\
+         <input id=\"search-q\" type=\"text\" name=\"q\" size=\"46\" value=\"{}\" placeholder=\"例: Rust axum  または  (tag:Rust OR tag:diary) AND tag:web\"></p>\n\
          <p><label for=\"search-since\">期間:</label>\n\
          <input id=\"search-since\" type=\"date\" name=\"since\" value=\"{}\" aria-label=\"開始日\"> 〜 \
          <input id=\"search-until\" type=\"date\" name=\"until\" value=\"{}\" aria-label=\"終了日\"></p>\n\
@@ -894,7 +894,7 @@ fn render_search_page_form(params: &SearchParams, all_tags: &[(String, usize)]) 
          <label><input type=\"radio\" name=\"tag_mode\" value=\"or\"{or_checked}> いずれか含む (OR)</label>\n\
          <div class=\"tag-checkboxes\">{checks}</div></p>\n\
          <p><input type=\"submit\" value=\"検索する\"> <a href=\"/search\">条件をクリア</a></p>\n\
-         <p><small>検索式ヒント: <code>tag:タグ名</code> / <code>title:語句</code> / <code>since:YYYY-MM-DD</code> / <code>until:YYYY-MM-DD</code> / <code>AND</code> / <code>OR</code> / <code>NOT</code> / <code>-除外語</code> / <code>( )</code> がそのまま使えます。</small></p>\n\
+         <p><small>検索式ヒント: <code>tag:rust</code> / <code>title:語句</code> / <code>since:YYYY-MM-DD</code> / <code>until:YYYY-MM-DD</code> / <code>AND</code> / <code>OR</code> / <code>NOT</code> / <code>-除外語</code> / <code>( )</code> がそのまま使えます。</small></p>\n\
          </form>\n",
         escape_html(&params.q),
         escape_html(&params.since),
