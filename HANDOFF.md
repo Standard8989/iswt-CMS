@@ -46,13 +46,14 @@
 
 ---
 
-## 5. 今後のロードマップ（これから実装していく機能）
+## 5. 今後のロードマップ（実装状況とこれから）
 
-1. **Phase 2: ブラウザからの編集・ログイン・ファイル添付**
-   - `tower-cookies`（署名付き・`HttpOnly`・`Secure`）＋ パスワードハッシュ（`argon2` 等）での安全な管理者ログイン
-   - ページ作成・編集・削除（`content/*.md` へのアトミック書き込み、Kukiki の `[...]` バグの無い素直な保存）
-   - 画像・添付ファイルアップロード（`static/data/` 等への安全な保存）
-   - 必要なら簡易日記機能（`content/diary/YYYY-MM-DD.md` 形式など）
+1. **Phase 2: ブラウザからの編集・ログイン・ファイル添付（実装済み）**
+   - `tower-cookies`（署名付き・`HttpOnly`・`Secure`）＋ `argon2`（Argon2id）での安全な管理者ログイン・CSRF 保護・ログイン試行レート制限（`cargo run -- setup` または `ISWT_ADMIN_PASSWORD_HASH`）
+   - ページ作成・編集・削除（`tempfile::NamedTempFile` 経由のアトミック書き込み、Kukiki の `[...]` バグの無い素直な保存）
+   - 画像・添付ファイルアップロード（`static/data/` への安全な保存、ファイル名・拡張子・10MiB 上限検証、`/data/` の `nosniff` 配信）
+   - 簡易日記機能（`/_admin/diary` からの `content/diary/YYYY-MM-DD.md` 保存、`/diary/` の日付降順エントリ一覧）
+   - HTTP ルーティング自動テスト一式（`build_app()` + `tower::ServiceExt::oneshot()`）
 2. **Phase 3: 掲示板（BBS）**
    - `rusqlite`（SQLite）でスレッド・レス管理（同時投稿に強いトランザクション）
    - **`ammonia`** による厳格な HTML サニタイズ / Markdown 無害化（XSS 対策）
