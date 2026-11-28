@@ -11,6 +11,7 @@ Kukiki-（Perl CGI）から移行するために作成中の、Rust 製軽量 CM
 - `src/counter.rs` — 自前アクセスカウンター（`data/counters.json` 永続化・Cookie 重複防止・SVG 生成）
 - `src/upload.rs` — 画像・添付ファイルのアップロード (`multipart`) と `/data/` 管理
 - `src/render.rs` — `pulldown-cmark` 変換・HTML エスケープ・`minijinja` 描画
+- `src/site.rs` — ディレクトリ別 `site_title` / `site_comment` 設定 (`data/site_config.json`)
 - `src/tests.rs` — ユニットテスト＆HTTP ルーティング自動テスト
 - `templates/layout.html` — 3ペイン HTML テンプレート（`minijinja`）
 - `static/styles/homepage.css` — 2000年代 `binzume.net` 準拠のレトロ 3ペイン CSS
@@ -38,7 +39,7 @@ cargo run -- setup
 
 ```bash
 cargo run
-# http://127.0.0.1:3000/ で待ち受け（PORT=8080 cargo run でポート変更可）
+# http://127.0.0.1:3000/ で待ち受け（PORT=8080 / HOST=0.0.0.0 で変更可）
 ```
 
 ## テスト

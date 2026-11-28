@@ -18,13 +18,14 @@ mod blog;
 mod content;
 mod counter;
 mod render;
+mod site;
 mod upload;
 
 #[cfg(test)]
 mod tests;
 
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     // `Arc` (Atomic Reference Counted) はスレッド安全な共有スマートポインタ（C++ の `std::shared_ptr` 相当）。
     sync::Arc,
@@ -41,12 +42,10 @@ use axum::{
 use tower_cookies::CookieManagerLayer;
 use tower_http::services::ServeDir;
 
-use crate::{auth::AuthState, counter::CounterState};
+use crate::{auth::AuthState, counter::CounterState, site::SiteConfigState};
 
 /// アプリケーション全体で共有する設定・状態。
 pub struct AppState {
-    pub site_title: String,
-    pub site_comment: String,
     pub author: String,
     pub content_dir: PathBuf,
     pub template_path: PathBuf,
@@ -54,6 +53,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub auth: AuthState,
     pub counter: CounterState,
+    pub site_config: SiteConfigState,
 }
 
 #[tokio::main]
@@ -90,6 +90,11 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(3000);
 
+    let host_str = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let host: IpAddr = host_str
+        .parse()
+        .unwrap_or_else(|err| panic!("Invalid HOST '{host_str}': {err}"));
+
     let auth = AuthState::load_from_env(&admin_config_path);
     if auth.password_hash.is_none() {
         eprintln!(
@@ -101,10 +106,13 @@ async fn main() {
         PathBuf::from("static/counter"),
         auth.cookie_secure,
     );
+    let site_config = SiteConfigState::load(
+        PathBuf::from("data/site_config.json"),
+        "Standard",
+        "Standard's homepage",
+    );
 
     let state = Arc::new(AppState {
-        site_title: "Standard".to_string(),
-        site_comment: "Standard's homepage".to_string(),
         author: "standard".to_string(),
         content_dir: PathBuf::from("content"),
         template_path: PathBuf::from("templates/layout.html"),
@@ -112,11 +120,12 @@ async fn main() {
         data_dir: PathBuf::from("static/data"),
         auth,
         counter,
+        site_config,
     });
 
     let app = build_app(state);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let addr = SocketAddr::from((host, port));
     println!("iswt-CMS listening on http://{addr}/");
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -147,7 +156,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         // 管理者認証（Phase 2）
         .route("/_admin/login", get(auth::show_login).post(auth::post_login))
         .route("/_admin/logout", post(auth::post_logout))
-        // ページ作成・編集・削除・日記（Phase 2）
+        // ページ作成・編集・削除・日記・ディレクトリ別サイト設定（Phase 2）
         .route("/_admin/new", get(content::show_new_page))
         .route("/_admin/edit", get(content::show_edit_index))
         .route("/_admin/edit/{*path}", get(content::show_edit_page))
@@ -157,6 +166,11 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/_admin/diary",
             get(content::show_diary_form).post(content::post_save_diary),
         )
+        .route(
+            "/_admin/site",
+            get(site::show_site_admin).post(site::post_save_site),
+        )
+        .route("/_admin/site/delete", post(site::post_delete_site))
         // ファイル添付・管理（Phase 2：multipart 上限をデフォルト 2MiB から 10MiB 超へ拡張）
         .route("/_admin/files", get(upload::show_files))
         .route(

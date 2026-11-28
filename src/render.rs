@@ -62,7 +62,7 @@ pub struct LayoutPage<'a> {
 
 /// `minijinja` を使って共通テンプレート (`templates/layout.html`) をレンダリングし、HTTP レスポンスにする。
 pub fn render_layout(state: &AppState, page: LayoutPage<'_>) -> Response {
-    render_layout_for_month(state, page, None)
+    render_layout_for_page(state, page, None, "")
 }
 
 /// カレンダーの表示年月 (`?cal=YYYY-MM`) を指定して共通テンプレートをレンダリングする。
@@ -71,9 +71,26 @@ pub fn render_layout_for_month(
     page: LayoutPage<'_>,
     calendar_ym: Option<(i32, u32)>,
 ) -> Response {
+    render_layout_for_page(state, page, calendar_ym, "")
+}
+
+/// カレンダー表示年月とディレクトリ単位のサイト設定 (`dir_key`) を指定して描画する。
+pub fn render_layout_for_page(
+    state: &AppState,
+    page: LayoutPage<'_>,
+    calendar_ym: Option<(i32, u32)>,
+    dir_key: &str,
+) -> Response {
     // 開発中に `layout.html` を編集したら即反映されるよう、今はリクエスト毎に読み込んでいる。
     let Ok(template_src) = fs::read_to_string(&state.template_path) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Missing layout.html").into_response();
+    };
+
+    let site_meta = state.site_config.resolve(dir_key);
+    let site_admin_url = if dir_key.is_empty() {
+        "/_admin/site".to_string()
+    } else {
+        format!("/_admin/site?dir={}", crate::blog::url_encode(dir_key))
     };
 
     // 左右ペインおよび `{{recent}}` / `{{pagelist}}` / `{{calendar}}` 等で使う全ページ一覧を収集する。
@@ -114,8 +131,8 @@ pub fn render_layout_for_month(
     };
 
     let rendered = tmpl.render(context!(
-        site_title => state.site_title.as_str(),
-        site_comment => state.site_comment.as_str(),
+        site_title => site_meta.site_title.as_str(),
+        site_comment => site_meta.site_comment.as_str(),
         author => state.author.as_str(),
         page_title => page.page_title,
         show_breadcrumbs => page.show_breadcrumbs,
@@ -125,6 +142,7 @@ pub fn render_layout_for_month(
         is_logged_in => is_logged_in,
         csrf_token => csrf_token,
         edit_url => edit_url,
+        site_admin_url => site_admin_url,
     ));
 
     match rendered {

@@ -23,6 +23,7 @@ use crate::{
     content::{PageSummary, is_valid_diary_date, normalize_slug, normalize_writable_slug},
     counter::{CounterState, base64_encode, render_counter_svg},
     render::{WidgetContext, render_markdown, render_markdown_with_widgets},
+    site::{SiteConfigState, normalize_dir_key},
     upload::sanitize_upload_filename,
 };
 
@@ -54,10 +55,13 @@ fn setup_test_app(cookie_secure: bool) -> (Router, TempDir, std::path::PathBuf) 
     let pw_hash = hash_password(TEST_PASSWORD).expect("hash test password");
     let auth = AuthState::new(Some(pw_hash), Key::generate(), cookie_secure);
     let counter = CounterState::load(root.join("data/counters.json"), counter_themes_dir, cookie_secure);
+    let site_config = SiteConfigState::load(
+        root.join("data/site_config.json"),
+        "Standard",
+        "Test site",
+    );
 
     let state = Arc::new(AppState {
-        site_title: "Standard".to_string(),
-        site_comment: "Test site".to_string(),
         author: "standard".to_string(),
         content_dir: content_dir.clone(),
         template_path: templates_dir.join("layout.html"),
@@ -65,6 +69,7 @@ fn setup_test_app(cookie_secure: bool) -> (Router, TempDir, std::path::PathBuf) 
         data_dir,
         auth,
         counter,
+        site_config,
     });
 
     (build_app(state), dir, content_dir)
@@ -1042,4 +1047,111 @@ async fn self_hosted_counter_deduplicates_visits_via_cookie_and_persists() {
 
     let saved_json = fs::read_to_string(guard.path().join("data/counters.json")).unwrap();
     assert!(saved_json.contains("\"standard-dev\": 2"));
+}
+
+#[test]
+fn directory_site_config_normalizes_paths_and_inherits_parent_meta() {
+    assert_eq!(normalize_dir_key(""), Some(String::new()));
+    assert_eq!(normalize_dir_key(" /dev/ "), Some("dev".to_string()));
+    assert_eq!(normalize_dir_key("dev/rust/"), Some("dev/rust".to_string()));
+    assert_eq!(normalize_dir_key("../etc"), None);
+    assert_eq!(normalize_dir_key("_admin/foo"), None);
+
+    let dir = TempDir::new().unwrap();
+    let cfg = SiteConfigState::load(dir.path().join("site_config.json"), "DefaultTitle", "DefaultComment");
+
+    // 初期状態は既定値
+    assert_eq!(cfg.resolve("dev/rust").site_title, "DefaultTitle");
+
+    // ルートと `dev` を設定すると、`dev/rust` は `dev` を継承し、`diary` はルートを継承する
+    cfg.set_dir(
+        "",
+        crate::site::SiteMeta {
+            site_title: "RootTitle".to_string(),
+            site_comment: "RootComment".to_string(),
+        },
+    )
+    .unwrap();
+    cfg.set_dir(
+        "dev",
+        crate::site::SiteMeta {
+            site_title: "DevTitle".to_string(),
+            site_comment: "DevComment".to_string(),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(cfg.resolve("").site_title, "RootTitle");
+    assert_eq!(cfg.resolve("diary").site_title, "RootTitle");
+    assert_eq!(cfg.resolve("dev").site_title, "DevTitle");
+    assert_eq!(cfg.resolve("dev/rust").site_title, "DevTitle");
+}
+
+#[tokio::test]
+async fn per_directory_site_title_and_comment_can_be_configured_via_admin_ui() {
+    let (app, guard, content_dir) = setup_test_app(true);
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    // 1. サブディレクトリ `dev/rust/note.md` を追加
+    fs::create_dir_all(content_dir.join("dev/rust")).unwrap();
+    fs::write(content_dir.join("dev/rust/note.md"), "# Rustメモ\n\n中身。\n").unwrap();
+
+    // 2. ルートと `dev` の `site_title` / `site_comment` を `/_admin/site` から設定
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/site",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("dir", ""),
+            ("site_title", "My Main Site"),
+            ("site_comment", "Main subtitle"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/site",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("dir", "dev"),
+            ("site_title", "Dev Lab"),
+            ("site_comment", "Coding notes"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // 3. `/` はルート設定、`/dev/` と `/dev/rust/note.html` は `dev` 設定、`/diary/` はルート継承
+    let (_, root_html) = send_get(&app, "/", None).await;
+    assert!(root_html.contains("<h1 class=\"site-title\"><a href=\"/\">My Main Site</a></h1>"));
+    assert!(root_html.contains("<div class=\"subtitle\">Main subtitle</div>"));
+
+    let (_, dev_html) = send_get(&app, "/dev/", None).await;
+    assert!(dev_html.contains("<h1 class=\"site-title\"><a href=\"/\">Dev Lab</a></h1>"));
+    assert!(dev_html.contains("<div class=\"subtitle\">Coding notes</div>"));
+
+    let (_, nested_html) = send_get(&app, "/dev/rust/note.html", None).await;
+    assert!(nested_html.contains("<h1 class=\"site-title\"><a href=\"/\">Dev Lab</a></h1>"));
+    assert!(nested_html.contains("<div class=\"subtitle\">Coding notes</div>"));
+
+    let (_, diary_html) = send_get(&app, "/diary/", None).await;
+    assert!(diary_html.contains("<h1 class=\"site-title\"><a href=\"/\">My Main Site</a></h1>"));
+
+    // 4. `/_admin/site/delete` で `dev` の個別設定を解除するとルート設定を継承する
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/site/delete",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("dir", "dev")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let (_, dev_after_reset) = send_get(&app, "/dev/", None).await;
+    assert!(dev_after_reset.contains("<h1 class=\"site-title\"><a href=\"/\">My Main Site</a></h1>"));
+    assert!(guard.path().join("data/site_config.json").is_file());
 }

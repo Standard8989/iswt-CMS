@@ -29,9 +29,10 @@ use crate::{
     },
     render::{
         DEFAULT_LEFT_MARKDOWN, DEFAULT_RIGHT_MARKDOWN, LayoutPage, WidgetContext, escape_html,
-        extract_title, render_layout, render_layout_for_month, render_markdown_with_widgets,
-        render_message_page,
+        extract_title, render_layout, render_layout_for_month, render_layout_for_page,
+        render_markdown_with_widgets, render_message_page,
     },
+    site::dir_key_from_content_path,
 };
 
 /// サイト内の各 Markdown 記事・ページの要約＆検索・カレンダー・タグ用メタデータ。
@@ -313,8 +314,9 @@ async fn render_markdown_page(
 
     let mut content_html = meta_bar;
     content_html.push_str(&render_markdown_with_widgets(&markdown, &ctx));
+    let dir_key = dir_key_from_content_path(&state.content_dir, &md_path);
 
-    render_layout_for_month(
+    render_layout_for_page(
         state,
         LayoutPage {
             page_title: &page_title,
@@ -325,6 +327,7 @@ async fn render_markdown_page(
             edit_slug: Some(slug),
         },
         cal_ym,
+        &dir_key,
     )
 }
 
@@ -465,7 +468,7 @@ fn render_diary_index(
         }
     }
 
-    render_layout_for_month(
+    render_layout_for_page(
         state,
         LayoutPage {
             page_title: "日記",
@@ -476,6 +479,7 @@ fn render_diary_index(
             edit_slug: None,
         },
         cal_ym,
+        "diary",
     )
 }
 
