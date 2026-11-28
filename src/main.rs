@@ -40,7 +40,7 @@ use axum::{
     routing::{get, post},
 };
 use tower_cookies::CookieManagerLayer;
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{auth::AuthState, counter::CounterState, site::SiteConfigState};
 
@@ -180,6 +180,16 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/_admin/files/delete", post(upload::post_delete_file))
         // 静的ファイル配信
+        // ファビコンは `<link rel="icon">` と古いブラウザの自動取得 (`/favicon.ico`) の両方に応答できるよう、
+        // 1 ファイル専用の `ServeFile`＋`route_service` でルート直下にも公開する（`styles_dir` 配下なら Docker にもそのまま入る）。
+        .route_service(
+            "/favicon.ico",
+            ServeFile::new(state.styles_dir.join("favicon.ico")),
+        )
+        .route_service(
+            "/favicon.png",
+            ServeFile::new(state.styles_dir.join("favicon.png")),
+        )
         .nest_service("/styles", ServeDir::new(&state.styles_dir))
         .merge(data_router)
         // ワイルドカード `/{*path}` は固定ルートより後に置く（Axum 0.8 では固有パスが優先される）

@@ -50,6 +50,8 @@ fn setup_test_app(cookie_secure: bool) -> (Router, TempDir, std::path::PathBuf) 
     fs::write(dev_dir.join("index.md"), "# 開発メモ\n\n中身。\n").unwrap();
     fs::write(content_dir.join("menu.md"), "### メニュー\n\n- [Top](/)\n").unwrap();
     fs::write(styles_dir.join("homepage.css"), "body { color: #002; }\n").unwrap();
+    fs::copy("static/styles/favicon.png", styles_dir.join("favicon.png")).unwrap();
+    fs::copy("static/styles/favicon.ico", styles_dir.join("favicon.ico")).unwrap();
     fs::copy("templates/layout.html", templates_dir.join("layout.html")).unwrap();
 
     let pw_hash = hash_password(TEST_PASSWORD).expect("hash test password");
@@ -1188,4 +1190,46 @@ async fn layout_loads_katex_and_highlightjs_only_when_needed() {
     assert!(algo_html.contains("katex.min.js"));
     assert!(algo_html.contains("highlight.min.js"));
     assert!(algo_html.contains("languages/rust.min.js"));
+}
+
+#[tokio::test]
+async fn favicon_links_and_binary_routes_work() {
+    let (app, _guard, _) = setup_test_app(true);
+
+    let (status, html) = send_get(&app, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("<link rel=\"icon\" type=\"image/png\" sizes=\"150x150\" href=\"/favicon.png\">"));
+    assert!(html.contains("<link rel=\"icon\" href=\"/favicon.ico\" sizes=\"any\">"));
+    assert!(html.contains("<link rel=\"apple-touch-icon\" href=\"/favicon.png\">"));
+
+    let png_res = app
+        .clone()
+        .oneshot(Request::builder().method("GET").uri("/favicon.png").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(png_res.status(), StatusCode::OK);
+    assert_eq!(
+        png_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    let png_bytes = png_res.into_body().collect().await.unwrap().to_bytes();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let ico_res = app
+        .clone()
+        .oneshot(Request::builder().method("GET").uri("/favicon.ico").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ico_res.status(), StatusCode::OK);
+    let ico_ct = ico_res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ico_ct.starts_with("image/"), "unexpected ico content-type: {ico_ct}");
+    let ico_bytes = ico_res.into_body().collect().await.unwrap().to_bytes();
+    assert!(ico_bytes.starts_with(&[0, 0, 1, 0]));
 }
