@@ -4,7 +4,37 @@
 <head>
 	<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	{% if has_code %}
+	<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.11.1/styles/github.min.css" crossorigin="anonymous">
+	{% endif %}
+	{% if has_math %}
+	<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" integrity="sha384-nB0miv6/jRmo5UMMR1wu3Gz6NLsoTkbqJghGIsx//Rlm+ZU03BU6SQNC66uf4l5+" crossorigin="anonymous">
+	{% endif %}
 	<link rel="stylesheet" type="text/css" href="/styles/homepage.css">
+	{% if has_code %}
+	<script defer src="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.11.1/highlight.min.js" crossorigin="anonymous"></script>
+	<script defer src="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.11.1/languages/rust.min.js" crossorigin="anonymous"></script>
+	{% endif %}
+	{% if has_math %}
+	<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" integrity="sha384-7zkQWkzuo3B5mTepMUcHkMB5jZaolc2xDwL6VFqjFALcbeS9Ggm/Yr2r3Dy4lfFg" crossorigin="anonymous"></script>
+	{% endif %}
+	{% if has_code or has_math %}
+	<script>
+	document.addEventListener("DOMContentLoaded", function () {
+		if (window.hljs) {
+			window.hljs.highlightAll();
+		}
+		if (window.katex) {
+			document.querySelectorAll("span.math").forEach(function (el) {
+				window.katex.render(el.textContent, el, {
+					displayMode: el.classList.contains("math-display"),
+					throwOnError: false
+				});
+			});
+		}
+	});
+	</script>
+	{% endif %}
 	{# {{ 変数 }} はデフォルトで HTML エスケープされる（XSS 対策） #}
 	<title>{{ page_title }} - {{ site_title }}</title>
 </head>

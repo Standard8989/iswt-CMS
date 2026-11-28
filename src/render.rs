@@ -130,6 +130,14 @@ pub fn render_layout_for_page(
         None => None,
     };
 
+    // 実際に描画する HTML にコードブロックや数式が含まれる時だけ CDN スクリプトを読み込む（通常ページは 0 JS のまま）。
+    let has_code = page.content_html.contains("<pre><code")
+        || left_html.contains("<pre><code")
+        || right_html.contains("<pre><code");
+    let has_math = page.content_html.contains("class=\"math ")
+        || left_html.contains("class=\"math ")
+        || right_html.contains("class=\"math ");
+
     let rendered = tmpl.render(context!(
         site_title => site_meta.site_title.as_str(),
         site_comment => site_meta.site_comment.as_str(),
@@ -143,6 +151,8 @@ pub fn render_layout_for_page(
         csrf_token => csrf_token,
         edit_url => edit_url,
         site_admin_url => site_admin_url,
+        has_code => has_code,
+        has_math => has_math,
     ));
 
     match rendered {
@@ -354,6 +364,8 @@ pub fn render_markdown(markdown: &str) -> String {
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
+    // `$...$` と `$$...$$` を数式としてパースし、`_` や `*` が斜体として壊れるのを防ぐ。
+    opts.insert(Options::ENABLE_MATH);
 
     let parser = Parser::new_ext(markdown, opts);
     let mut out = String::new();

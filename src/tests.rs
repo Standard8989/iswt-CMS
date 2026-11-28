@@ -1155,3 +1155,37 @@ async fn per_directory_site_title_and_comment_can_be_configured_via_admin_ui() {
     assert!(dev_after_reset.contains("<h1 class=\"site-title\"><a href=\"/\">My Main Site</a></h1>"));
     assert!(guard.path().join("data/site_config.json").is_file());
 }
+
+#[test]
+fn markdown_parses_inline_and_display_math_without_italic_corruption() {
+    let md = "漸化式は $a_i + b_j = c_{i,j}$ で、総和は\n\n$$\n\\sum_{k=1}^n k = \\frac{n(n+1)}{2}\n$$\n\nです。\n";
+    let html = render_markdown(md);
+    assert!(html.contains("<span class=\"math math-inline\">a_i + b_j = c_{i,j}</span>"));
+    assert!(html.contains("<span class=\"math math-display\">"));
+    assert!(!html.contains("<em>"));
+}
+
+#[tokio::test]
+async fn layout_loads_katex_and_highlightjs_only_when_needed() {
+    let (app, _guard, content_dir) = setup_test_app(true);
+
+    // 1. コードも数式も無い通常ページには KaTeX / Highlight.js を読み込まない
+    let (status, plain_html) = send_get(&app, "/about.html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!plain_html.contains("katex.min.js"));
+    assert!(!plain_html.contains("highlight.min.js"));
+
+    // 2. コードブロックと数式を含む記事にはそれぞれ自動差し込みされる
+    fs::write(
+        content_dir.join("algo.md"),
+        "# 競プロメモ\n\n計算量は $O(N \\log N)$ です。\n\n```rust\nfn main() { println!(\"ok\"); }\n```\n",
+    )
+    .unwrap();
+    let (status, algo_html) = send_get(&app, "/algo.html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(algo_html.contains("<span class=\"math math-inline\">O(N \\log N)</span>"));
+    assert!(algo_html.contains("<pre><code class=\"language-rust\">"));
+    assert!(algo_html.contains("katex.min.js"));
+    assert!(algo_html.contains("highlight.min.js"));
+    assert!(algo_html.contains("languages/rust.min.js"));
+}
