@@ -1332,6 +1332,21 @@ fn markdown_images_link_to_original_and_css_constrains_display_box() {
     assert!(css.contains("height: auto;"));
 }
 
+#[tokio::test]
+async fn layout_includes_cache_busted_css_link_and_serves_with_query() {
+    let (app, _guard, _) = setup_test_app(true);
+    let (status, html) = send_get(&app, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let marker = "href=\"/styles/homepage.css?v=";
+    let start = html.find(marker).expect("cache-busted css link") + "href=\"".len();
+    let end = start + html[start..].find('"').unwrap();
+    let css_url = &html[start..end];
+
+    let (css_status, css_body) = send_get(&app, css_url, None).await;
+    assert_eq!(css_status, StatusCode::OK);
+    assert!(css_body.contains("color: #002"));
+}
+
 #[test]
 fn unique_upload_filename_appends_suffix_within_utf8_byte_limit() {
     let dir = TempDir::new().unwrap();

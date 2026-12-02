@@ -1,6 +1,6 @@
 //! HTML レンダリング・Markdown 変換・テンプレート差し込み担当モジュール。
 
-use std::fs;
+use std::{fs, time::UNIX_EPOCH};
 
 use axum::{
     http::StatusCode,
@@ -138,6 +138,14 @@ pub fn render_layout_for_page(
         || left_html.contains("class=\"math ")
         || right_html.contains("class=\"math ");
 
+    // CSS 更新後にブラウザの古いキャッシュが残ってレイアウト崩れが起きないよう、更新時刻をクエリに付ける。
+    let css_version = fs::metadata(state.styles_dir.join("homepage.css"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(1);
+
     let rendered = tmpl.render(context!(
         site_title => site_meta.site_title.as_str(),
         site_comment => site_meta.site_comment.as_str(),
@@ -153,6 +161,7 @@ pub fn render_layout_for_page(
         site_admin_url => site_admin_url,
         has_code => has_code,
         has_math => has_math,
+        css_version => css_version,
     ));
 
     match rendered {
