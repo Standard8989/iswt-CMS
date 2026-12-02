@@ -178,6 +178,11 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(upload::post_upload_file)
                 .layer(DefaultBodyLimit::max(upload::MAX_UPLOAD_BYTES + 256 * 1024)),
         )
+        .route(
+            "/_admin/files/upload-json",
+            post(upload::post_upload_file_json)
+                .layer(DefaultBodyLimit::max(upload::MAX_UPLOAD_BYTES + 256 * 1024)),
+        )
         .route("/_admin/files/delete", post(upload::post_delete_file))
         // 静的ファイル配信
         // ファビコンは `<link rel="icon">` と古いブラウザの自動取得 (`/favicon.ico`) の両方に応答できるよう、

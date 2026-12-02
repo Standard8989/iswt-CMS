@@ -33,6 +33,7 @@ use crate::{
         render_markdown_with_widgets, render_message_page,
     },
     site::dir_key_from_content_path,
+    upload::render_editor_attachment_panel,
 };
 
 /// サイト内の各 Markdown 記事・ページの要約＆検索・カレンダー・タグ用メタデータ。
@@ -592,8 +593,10 @@ fn render_editor_page(
         ));
     }
 
+    let attach_panel = render_editor_attachment_panel(state, session, "markdown");
     body.push_str(&format!(
         "<p><label for='markdown'>本文 (Markdown):</label><br>\n\
+         {attach_panel}\
          <textarea id='markdown' name='markdown' class='editor'>{}</textarea><br>\n\
          <small>差し込みタグ: <code>{{{{recent}}}}</code> / <code>{{{{recent:10}}}}</code>（最近の更新）、\
          <code>{{{{pagelist}}}}</code>（ページ一覧）、<code>{{{{calendar}}}}</code>（月間カレンダー）、\
@@ -1133,6 +1136,7 @@ fn render_diary_html(
         })
         .unwrap_or_default();
 
+    let attach_panel = render_editor_attachment_panel(state, session, "body");
     html.push_str(&format!(
         "<form class='cms-form' method='post' action='/_admin/diary'>\n\
          <input type='hidden' name='csrf_token' value='{}'>\n\
@@ -1146,6 +1150,7 @@ fn render_diary_html(
          <p><label for='tags'>タグ (カンマ区切り):</label><br>\n\
          <input id='tags' name='tags' type='text' size='48' value='{}' placeholder='例: diary, rust, axum'></p>\n\
          <p><label for='body'>本文 (Markdown):</label><br>\n\
+         {attach_panel}\
          <textarea id='body' name='body' class='editor'>{}</textarea></p>\n\
          <p><input type='submit' value='保存する'></p>\n\
          </form>\n",

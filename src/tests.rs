@@ -24,7 +24,7 @@ use crate::{
     counter::{CounterState, base64_encode, render_counter_svg},
     render::{WidgetContext, render_markdown, render_markdown_with_widgets},
     site::{SiteConfigState, normalize_dir_key},
-    upload::sanitize_upload_filename,
+    upload::{resolve_unique_upload_filename, sanitize_upload_filename},
 };
 
 const TEST_PASSWORD: &str = "super-secret-test-pw";
@@ -1330,4 +1330,118 @@ fn markdown_images_link_to_original_and_css_constrains_display_box() {
     assert!(css.contains("max-height: 360px;"));
     assert!(css.contains("width: auto;"));
     assert!(css.contains("height: auto;"));
+}
+
+#[test]
+fn unique_upload_filename_appends_suffix_within_utf8_byte_limit() {
+    let dir = TempDir::new().unwrap();
+    assert_eq!(
+        resolve_unique_upload_filename(dir.path(), "shot.png"),
+        Some("shot.png".to_string())
+    );
+    fs::write(dir.path().join("shot.png"), b"1").unwrap();
+    assert_eq!(
+        resolve_unique_upload_filename(dir.path(), "shot.png"),
+        Some("shot-2.png".to_string())
+    );
+    fs::write(dir.path().join("shot-2.png"), b"2").unwrap();
+    assert_eq!(
+        resolve_unique_upload_filename(dir.path(), "shot.png"),
+        Some("shot-3.png".to_string())
+    );
+
+    // 200B ギリギリの日本語名でも UTF-8 境界を壊さずに `-2` を付けられる
+    let long_name = format!("{}.png", "あ".repeat(65)); // 65 * 3 + 4 = 199B
+    fs::write(dir.path().join(&long_name), b"3").unwrap();
+    let unique = resolve_unique_upload_filename(dir.path(), &long_name).unwrap();
+    assert!(unique.ends_with("-2.png"));
+    assert!(unique.len() <= 200);
+}
+
+#[tokio::test]
+async fn editor_inline_json_upload_and_attachment_panel_work() {
+    let (app, _guard, _) = setup_test_app(true);
+
+    // 1. 未ログインは 401 JSON
+    let unauth_req = Request::builder()
+        .method("POST")
+        .uri("/_admin/files/upload-json")
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=----b")
+        .body(Body::from("------b--\r\n"))
+        .unwrap();
+    let (status, _, body) = send_request(&app, unauth_req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.contains("管理者ログインが必要です"));
+
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    // 2. 日記編集フォームとページ編集フォームの両方に埋め込みアップロード欄が出る
+    let (status, diary_html) = send_get(&app, "/_admin/diary", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(diary_html.contains("data-target='body'"));
+    assert!(diary_html.contains("/_admin/files/upload-json"));
+
+    let (status, new_html) = send_get(&app, "/_admin/new", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(new_html.contains("data-target='markdown'"));
+
+    // 3. CSRF 不一致は 403 JSON
+    let mut bad_csrf_req = build_multipart_request(
+        &cookie,
+        "wrong-csrf",
+        "shot.png",
+        "image/png",
+        b"\x89PNG\r\n\x1a\nA",
+    );
+    *bad_csrf_req.uri_mut() = "/_admin/files/upload-json".parse().unwrap();
+    let (status, _, _) = send_request(&app, bad_csrf_req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 4. 不正拡張子は 400 JSON
+    let mut bad_ext_req = build_multipart_request(
+        &cookie,
+        &csrf,
+        "evil.html",
+        "text/html",
+        b"<script>1</script>",
+    );
+    *bad_ext_req.uri_mut() = "/_admin/files/upload-json".parse().unwrap();
+    let (status, _, _) = send_request(&app, bad_ext_req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 5. 同名ファイルを連続アップロードすると自動で `-2` が付いて上書きせず両方残る
+    let mut req1 = build_multipart_request(
+        &cookie,
+        &csrf,
+        "スクリーンショット (1).png",
+        "image/png",
+        b"\x89PNG\r\n\x1a\nONE",
+    );
+    *req1.uri_mut() = "/_admin/files/upload-json".parse().unwrap();
+    let (status, _, body1) = send_request(&app, req1).await;
+    assert_eq!(status, StatusCode::OK);
+    let json1: serde_json::Value = serde_json::from_str(&body1).unwrap();
+    assert_eq!(json1["filename"], "スクリーンショット (1).png");
+    assert_eq!(json1["is_image"], true);
+    assert!(json1["snippet"].as_str().unwrap().starts_with("![スクリーンショット (1).png](/data/"));
+
+    let mut req2 = build_multipart_request(
+        &cookie,
+        &csrf,
+        "スクリーンショット (1).png",
+        "image/png",
+        b"\x89PNG\r\n\x1a\nTWO",
+    );
+    *req2.uri_mut() = "/_admin/files/upload-json".parse().unwrap();
+    let (status, _, body2) = send_request(&app, req2).await;
+    assert_eq!(status, StatusCode::OK);
+    let json2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+    assert_eq!(json2["filename"], "スクリーンショット (1)-2.png");
+
+    // 6. 日記画面を開き直すと既存ファイル一覧ピッカーにも反映されている
+    let (status, diary_html_after) = send_get(&app, "/_admin/diary", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(diary_html_after.contains("スクリーンショット (1).png"));
+    assert!(diary_html_after.contains("スクリーンショット (1)-2.png"));
+    assert!(diary_html_after.contains("<span class='editor-file-count'>2</span>"));
 }

@@ -460,6 +460,57 @@ form.cms-form textarea.editor {
 	font-family: monospace;
 	line-height: 1.4;
 }
+form.cms-form textarea.editor.is-dragover {
+	border-color: #44a;
+	background-color: #f4f4ff;
+}
+div.editor-attach {
+	border: 1px solid #99d;
+	background-color: #f8f8ff;
+	padding: 0.35em 0.6em;
+	margin: 0.25em 0 0.4em;
+	font-size: 0.9em;
+}
+div.editor-attach-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5em;
+}
+label.editor-file-label {
+	font-weight: bold;
+}
+span.editor-attach-status {
+	color: #227;
+	font-weight: bold;
+}
+span.editor-attach-status.is-error {
+	color: #900;
+}
+div.editor-attach-hint {
+	margin-top: 0.2em;
+	color: #336;
+}
+details.editor-existing-files {
+	margin-top: 0.3em;
+}
+details.editor-existing-files summary {
+	cursor: pointer;
+	font-weight: bold;
+	color: #227;
+}
+ul.editor-file-list {
+	margin: 0.3em 0 0;
+	padding-left: 0;
+	list-style: none;
+	max-height: 11em;
+	overflow-y: auto;
+	border-top: 1px solid #cce;
+	padding-top: 0.25em;
+}
+ul.editor-file-list li {
+	margin: 0.2em 0;
+}
 form.cms-form input[type="submit"],
 form.cms-form button,
 button.link-btn {
