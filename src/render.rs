@@ -7,7 +7,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use minijinja::{Environment, context};
-use pulldown_cmark::{Options, Parser, html};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd, html};
 
 use crate::{
     AppState,
@@ -357,6 +357,9 @@ fn render_page_links(pages: &[PageSummary]) -> String {
 
 /// `pulldown-cmark` で Markdown 文字列を HTML 文字列に変換する。
 ///
+/// - 単独の画像 (`![alt](url)`) は縮小表示からクリックで元解像度を開けるよう `<a href="url">` で包む
+///   （すでに `[![alt](url)](link)` のようにリンク内にある画像や危険なスキームは対象外）。
+///
 /// Note: `pulldown-cmark` は Markdown 中の生 HTML タグをそのまま出力する仕様のため、
 /// 信頼できない投稿（将来の BBS 等）を扱う際は `ammonia` クレート等でのサニタイズが必要になる。
 pub fn render_markdown(markdown: &str) -> String {
@@ -368,9 +371,74 @@ pub fn render_markdown(markdown: &str) -> String {
     opts.insert(Options::ENABLE_MATH);
 
     let parser = Parser::new_ext(markdown, opts);
+    // `pulldown-cmark` は開始タグ・本文・終了タグをイベント列として順に流す（C# の XmlReader / イテレータに近い仕組み）。
+    // `Tag::Image` の前後に `Tag::Link` を差し込んでから `push_html` に渡すことで、URL エスケープや alt 処理もライブラリに任せられる。
+    let mut events = Vec::new();
+    let mut link_depth: usize = 0;
+    let mut image_depth: usize = 0;
+    let mut auto_linked_image = false;
+
+    for event in parser {
+        match event {
+            Event::Start(Tag::Link { .. }) => {
+                link_depth += 1;
+                events.push(event);
+            }
+            Event::End(TagEnd::Link) => {
+                link_depth = link_depth.saturating_sub(1);
+                events.push(event);
+            }
+            Event::Start(Tag::Image {
+                ref dest_url,
+                ref title,
+                ..
+            }) => {
+                if link_depth == 0 && image_depth == 0 && is_safe_image_link_url(dest_url) {
+                    let link_title = if title.is_empty() {
+                        "クリックで原寸表示".into()
+                    } else {
+                        title.clone()
+                    };
+                    events.push(Event::Start(Tag::Link {
+                        link_type: LinkType::Inline,
+                        dest_url: dest_url.clone(),
+                        title: link_title,
+                        id: "".into(),
+                    }));
+                    auto_linked_image = true;
+                }
+                image_depth += 1;
+                events.push(event);
+            }
+            Event::End(TagEnd::Image) => {
+                image_depth = image_depth.saturating_sub(1);
+                events.push(event);
+                if image_depth == 0 && auto_linked_image {
+                    events.push(Event::End(TagEnd::Link));
+                    auto_linked_image = false;
+                }
+            }
+            other => events.push(other),
+        }
+    }
+
     let mut out = String::new();
-    html::push_html(&mut out, parser);
+    html::push_html(&mut out, events.into_iter());
     out
+}
+
+/// 画像クリック時の自動リンク先として安全な URL（相対パスまたは `http:` / `https:`）かを判定する。
+fn is_safe_image_link_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let before_path = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some((scheme, _)) = before_path.split_once(':') {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    } else {
+        true
+    }
 }
 
 /// HTML 属性値・テキスト向けに特殊文字 5 種をエスケープする（XSS 防止用）。

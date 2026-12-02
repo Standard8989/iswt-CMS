@@ -1301,3 +1301,33 @@ async fn favicon_links_and_binary_routes_work() {
     let ico_bytes = ico_res.into_body().collect().await.unwrap().to_bytes();
     assert!(ico_bytes.starts_with(&[0, 0, 1, 0]));
 }
+
+#[test]
+fn markdown_images_link_to_original_and_css_constrains_display_box() {
+    // 1. 単独画像は原寸画像へのリンクで包まれる
+    let plain = render_markdown("![スクリーンショット](/data/shot%20%281%29.png)");
+    assert!(plain.contains(
+        "<a href=\"/data/shot%20%281%29.png\" title=\"クリックで原寸表示\"><img src=\"/data/shot%20%281%29.png\" alt=\"スクリーンショット\" /></a>"
+    ));
+
+    // 2. title 指定時はそのまま title を引き継ぐ
+    let titled = render_markdown("![説明](/data/a.png \"キャプション\")");
+    assert!(titled.contains("<a href=\"/data/a.png\" title=\"キャプション\"><img src=\"/data/a.png\" alt=\"説明\" title=\"キャプション\" /></a>"));
+
+    // 3. 既に明示リンクで包まれている画像は二重リンクにしない
+    let linked = render_markdown("[![バナー](/data/banner.png)](https://example.com/)");
+    assert!(linked.contains("<a href=\"https://example.com/\"><img src=\"/data/banner.png\" alt=\"バナー\" /></a>"));
+    assert!(!linked.contains("href=\"/data/banner.png\""));
+
+    // 4. 危険なスキームは自動リンクしない
+    let unsafe_img = render_markdown("![x](javascript:alert(1))");
+    assert!(!unsafe_img.contains("<a "));
+
+    // 5. 本番 CSS が本文画像をアスペクト比維持のまま長方形枠内に収める設定になっている
+    let css = fs::read_to_string("static/styles/homepage.css").unwrap();
+    assert!(css.contains("div.ccenter img"));
+    assert!(css.contains("max-width: min(100%, 480px);"));
+    assert!(css.contains("max-height: 360px;"));
+    assert!(css.contains("width: auto;"));
+    assert!(css.contains("height: auto;"));
+}
