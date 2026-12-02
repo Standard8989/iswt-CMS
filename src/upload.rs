@@ -1,7 +1,7 @@
 //! 画像・添付ファイルのアップロード・一覧・削除モジュール (`static/data/` -> `/data/...`)。
 //!
 //! ## セキュリティ設計
-//! 1. **ファイル名の厳格サニタイズ**: ディレクトリ区切り (`/` `\`) や `..` や特殊文字を拒否する。
+//! 1. **最低限のファイル名サニタイズ**: パス区切り (`/` `\`) や `..`・先頭 `.`・制御文字・OS 予約記号を拒否し、日本語やスペース等は許可する。
 //! 2. **拡張子ホワイトリスト**: `.html` / `.svg` / `.js` などブラウザでスクリプト実行可能な形式を禁止し、
 //!    画像・テキスト・アーカイブ等だけに制限することで Stored XSS を防ぐ。
 //! 3. **サイズ上限**: 1 ファイルあたり 10 MiB を上限にし、巨大送信によるメモリ・ディスク枯渇を防ぐ。
@@ -27,6 +27,9 @@ use crate::{
 /// 1 回のアップロード上限（10 MiB）。
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 
+/// 日本語 (UTF-8 3B/文字) でも長めの名前を通しつつ Linux ext4 の 255B 上限内に収めるための上限。
+const MAX_UPLOAD_FILENAME_BYTES: usize = 200;
+
 /// 同一オリジン (`/data/...`) で安全に配信できる許可拡張子（`.svg` や `.html` は XSS 防止のため除外）。
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "txt", "md", "pdf", "zip", "tar", "gz",
@@ -41,18 +44,21 @@ pub struct DeleteFileForm {
 }
 
 /// アップロードされた生ファイル名から安全なファイル名だけを検証して取り出す。
+///
+/// 日本語・スペース・括弧など一般的な文字は通しつつ、パストラバーサル・隠しファイル・
+/// 制御文字・Windows/OS 上の禁止記号・スクリプト実行可能な拡張子だけを弾く。
 pub fn sanitize_upload_filename(raw: &str) -> Option<String> {
     // ブラウザや OS によってはパス付きで渡す場合があるため、末尾要素だけを取る。
     let base = raw.rsplit(['/', '\\']).next()?.trim();
     if base.is_empty() || base == "." || base == ".." || base.starts_with('.') {
         return None;
     }
-    if base.len() > 120 {
+    if base.len() > MAX_UPLOAD_FILENAME_BYTES {
         return None;
     }
-    if !base
+    if base
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
     {
         return None;
     }
@@ -62,6 +68,19 @@ pub fn sanitize_upload_filename(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// URL パスセグメント用のパーセントエンコード（空白も `+` ではなく `%20` にして `ServeDir` と整合させる）。
+fn encode_url_path_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn is_image_filename(name: &str) -> bool {
@@ -114,7 +133,7 @@ fn render_files_page(
     body.push_str(&format!(
         "<form class='cms-form' method='post' action='/_admin/files/upload' enctype='multipart/form-data'>\n\
          <input type='hidden' name='csrf_token' value='{}'>\n\
-         <p><label for='file'>ファイル選択（最大 10 MiB / 半角英数字と . - _ のみ）:</label><br>\n\
+         <p><label for='file'>ファイル選択（最大 10 MiB / 日本語・スペース等も可）:</label><br>\n\
          <input id='file' name='file' type='file' required></p>\n\
          <p><label><input type='checkbox' name='overwrite' value='1'> 同名ファイルがあれば上書きする</label></p>\n\
          <p><input type='submit' value='アップロード'></p>\n\
@@ -128,11 +147,13 @@ fn render_files_page(
     } else {
         body.push_str("<table>\n<tr><th>ファイル</th><th>サイズ</th><th>Markdown 貼り付け例</th><th>操作</th></tr>\n");
         for (name, size) in files {
-            let url = format!("/data/{name}");
+            // スペース・括弧・日本語を含むファイル名でもリンクや Markdown 記法が壊れないようエンコードする。
+            let url = format!("/data/{}", encode_url_path_segment(&name));
+            let md_label = name.replace('[', "\\[").replace(']', "\\]");
             let snippet = if is_image_filename(&name) {
-                format!("![{name}]({url})")
+                format!("![{md_label}]({url})")
             } else {
-                format!("[{name}]({url})")
+                format!("[{md_label}]({url})")
             };
             body.push_str(&format!(
                 "<tr>\n\
@@ -271,7 +292,7 @@ pub async fn post_upload_file(
             &state,
             &session,
             StatusCode::BAD_REQUEST,
-            Some("ファイル名は半角英数字・ドット・ハイフン・アンダースコアのみ、かつ許可された拡張子にしてください。"),
+            Some("使用できない文字を含むか、許可されていない拡張子のファイル名です。"),
         );
     };
 

@@ -293,11 +293,21 @@ fn argon2_password_hash_verifies_correctly() {
 fn upload_filename_sanitizer_blocks_unsafe_and_xss_types() {
     assert_eq!(sanitize_upload_filename("photo.png"), Some("photo.png".to_string()));
     assert_eq!(sanitize_upload_filename("C:\\fakepath\\pic_01.jpg"), Some("pic_01.jpg".to_string()));
+    assert_eq!(
+        sanitize_upload_filename("スクリーンショット (1).png"),
+        Some("スクリーンショット (1).png".to_string())
+    );
+    assert_eq!(
+        sanitize_upload_filename("good name & 2026.pdf"),
+        Some("good name & 2026.pdf".to_string())
+    );
     assert_eq!(sanitize_upload_filename("evil.html"), None);
     assert_eq!(sanitize_upload_filename("vector.svg"), None);
     assert_eq!(sanitize_upload_filename("../secret.png"), Some("secret.png".to_string()));
     assert_eq!(sanitize_upload_filename(".hidden.png"), None);
-    assert_eq!(sanitize_upload_filename("bad name.png"), None);
+    assert_eq!(sanitize_upload_filename("bad:name.png"), None);
+    assert_eq!(sanitize_upload_filename("bad\0name.png"), None);
+    assert_eq!(sanitize_upload_filename("bad<script>.png"), None);
 }
 
 #[test]
@@ -569,6 +579,64 @@ async fn file_upload_serve_and_delete_work_safely() {
     assert_eq!(status, StatusCode::SEE_OTHER);
 
     let (status, _) = send_get(&app, "/data/sample_img.png", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 日本語・スペース・括弧付きファイル名もアップロード／URL配信／削除できること
+    let jp_name = "スクリーンショット (1).png";
+    let jp_req = build_multipart_request(
+        &cookie,
+        &csrf,
+        jp_name,
+        "image/png",
+        b"\x89PNG\r\n\x1a\nFAKEPNG_JP",
+    );
+    let (status, _, _) = send_request(&app, jp_req).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let (status, list_html) = send_get(&app, "/_admin/files", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list_html.contains(jp_name));
+    assert!(list_html.contains("%20%281%29.png"));
+    let href_start = list_html
+        .find("href='/data/%")
+        .expect("encoded /data/ href should exist")
+        + "href='".len();
+    let href_end = href_start
+        + list_html[href_start..]
+            .find('\'')
+            .expect("closing quote for href should exist");
+    let encoded_url = &list_html[href_start..href_end];
+    assert!(list_html.contains(&format!("![{jp_name}]({encoded_url})")));
+
+    let (status, _, _) = send_request(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri(encoded_url)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/files/delete",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("filename", jp_name)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let (status, _, _) = send_request(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri(encoded_url)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
