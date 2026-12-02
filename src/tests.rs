@@ -1323,9 +1323,11 @@ fn markdown_images_link_to_original_and_css_constrains_display_box() {
     let unsafe_img = render_markdown("![x](javascript:alert(1))");
     assert!(!unsafe_img.contains("<a "));
 
-    // 5. 本番 CSS が本文画像をアスペクト比維持のまま長方形枠内に収める設定になっている
+    // 5. 本番 CSS が本文画像をアスペクト比維持のまま長方形枠内に収める設定・ブロック配置になっている
     let css = fs::read_to_string("static/styles/homepage.css").unwrap();
     assert!(css.contains("div.ccenter img"));
+    assert!(css.contains("display: block;"));
+    assert!(css.contains("div.ccenter a:has(> img)"));
     assert!(css.contains("max-width: min(100%, 480px);"));
     assert!(css.contains("max-height: 360px;"));
     assert!(css.contains("width: auto;"));
@@ -1390,11 +1392,13 @@ async fn editor_inline_json_upload_and_attachment_panel_work() {
 
     let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
 
-    // 2. 日記編集フォームとページ編集フォームの両方に埋め込みアップロード欄が出る
+    // 2. 日記編集フォームとページ編集フォームの両方に埋め込みアップロード欄が出る（DOMContentLoaded 待機付き）
     let (status, diary_html) = send_get(&app, "/_admin/diary", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(diary_html.contains("data-target='body'"));
     assert!(diary_html.contains("/_admin/files/upload-json"));
+    assert!(diary_html.contains("DOMContentLoaded"));
+    assert!(diary_html.contains("<p><label for='body'>本文 (Markdown):</label></p>"));
 
     let (status, new_html) = send_get(&app, "/_admin/new", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);

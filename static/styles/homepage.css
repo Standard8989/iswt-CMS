@@ -356,19 +356,32 @@ span.math-display {
 }
 
 /* 本文（中央ペイン）の貼り付け画像は元データの解像度・アスペクト比を保ったまま、
-   適切な長方形（最大 480x360px、狭い画面では幅 100%）に収まるように表示だけ縮小する */
+   適切な長方形（最大 480x360px、狭い画面では幅 100%）に収まるように表示だけ縮小する。
+   空行無しでテキストの直下に書いた場合も文字と横並びにならないようブロック要素にする */
 div.ccenter img {
+	display: block;
+	margin: 0.4em 0;
 	max-width: 100%;
 	max-width: min(100%, 480px);
 	max-height: 360px;
 	width: auto;
 	height: auto;
-	vertical-align: middle;
+}
+div.ccenter a:has(> img) {
+	display: block;
+	width: fit-content;
+	max-width: 100%;
+	margin: 0.4em 0;
+}
+div.ccenter a:has(> img) img {
+	margin: 0;
 }
 div.ccenter a:has(> img):hover {
 	text-decoration: none;
 }
 div.ccenter div.counter img {
+	display: inline;
+	margin: 0;
 	max-width: 100%;
 	max-height: none;
 }

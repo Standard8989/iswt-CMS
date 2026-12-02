@@ -296,100 +296,131 @@ pub fn render_editor_attachment_panel(
          </div>\n\
          <script>\n\
          (function () {{\n\
-         \tvar panel = document.querySelector(\".editor-attach[data-target='{}']\");\n\
-         \tif (!panel) return;\n\
-         \tvar textarea = document.getElementById(panel.getAttribute(\"data-target\"));\n\
-         \tif (!textarea) return;\n\
-         \tvar csrf = panel.getAttribute(\"data-csrf\") || \"\";\n\
-         \tvar fileInput = panel.querySelector(\".editor-file-input\");\n\
-         \tvar statusEl = panel.querySelector(\".editor-attach-status\");\n\
-         \tvar fileList = panel.querySelector(\".editor-file-list\");\n\
-         \tvar countEl = panel.querySelector(\".editor-file-count\");\n\
-         \tvar emptyMsg = panel.querySelector(\".editor-no-files\");\n\
-         \tfunction setStatus(msg, isError) {{\n\
-         \t\tif (!statusEl) return;\n\
-         \t\tstatusEl.textContent = msg;\n\
-         \t\tif (isError) {{ statusEl.classList.add(\"is-error\"); }} else {{ statusEl.classList.remove(\"is-error\"); }}\n\
-         \t}}\n\
-         \tfunction insertAtCursor(snippet) {{\n\
-         \t\tvar start = typeof textarea.selectionStart === \"number\" ? textarea.selectionStart : textarea.value.length;\n\
-         \t\tvar end = typeof textarea.selectionEnd === \"number\" ? textarea.selectionEnd : textarea.value.length;\n\
-         \t\tvar before = textarea.value.slice(0, start);\n\
-         \t\tvar after = textarea.value.slice(end);\n\
-         \t\tvar prefix = before.length > 0 && !before.endsWith(\"\\n\") ? \"\\n\" : \"\";\n\
-         \t\tvar suffix = after.length > 0 && !after.startsWith(\"\\n\") ? \"\\n\" : \"\";\n\
-         \t\tvar insertion = prefix + snippet + suffix;\n\
-         \t\ttextarea.value = before + insertion + after;\n\
-         \t\tvar pos = before.length + insertion.length;\n\
-         \t\ttextarea.focus();\n\
-         \t\ttextarea.setSelectionRange(pos, pos);\n\
-         \t}}\n\
-         \tfunction pad2(n) {{ return n < 10 ? \"0\" + n : String(n); }}\n\
-         \tfunction makePasteFilename(file) {{\n\
-         \t\tvar orig = file && file.name ? file.name : \"\";\n\
-         \t\tif (orig && !/^(image\\.(png|jpe?g|gif|webp)|blob)$/i.test(orig)) {{ return orig; }}\n\
-         \t\tvar d = new Date();\n\
-         \t\tvar stamp = d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + \"-\" + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds());\n\
-         \t\tvar ext = \"png\";\n\
-         \t\tif (file && file.type) {{\n\
-         \t\t\tif (file.type === \"image/jpeg\") ext = \"jpg\";\n\
-         \t\t\telse if (file.type === \"image/gif\") ext = \"gif\";\n\
-         \t\t\telse if (file.type === \"image/webp\") ext = \"webp\";\n\
-         \t\t}}\n\
-         \t\treturn \"paste-\" + stamp + \".\" + ext;\n\
-         \t}}\n\
-         \tfunction appendUploadedEntry(item) {{\n\
-         \t\tif (!fileList) return;\n\
-         \t\tif (emptyMsg) {{ emptyMsg.style.display = \"none\"; }}\n\
-         \t\tvar li = document.createElement(\"li\");\n\
-         \t\tvar btn = document.createElement(\"button\");\n\
-         \t\tbtn.type = \"button\";\n\
-         \t\tbtn.className = \"link-btn editor-insert-btn\";\n\
-         \t\tbtn.setAttribute(\"data-snippet\", item.snippet);\n\
-         \t\tbtn.textContent = \"挿入\";\n\
-         \t\tvar link = document.createElement(\"a\");\n\
-         \t\tlink.href = item.url;\n\
-         \t\tlink.target = \"_blank\";\n\
-         \t\tlink.rel = \"noopener noreferrer\";\n\
-         \t\tlink.textContent = item.filename;\n\
-         \t\tli.appendChild(btn);\n\
-         \t\tli.appendChild(document.createTextNode(\" \"));\n\
-         \t\tli.appendChild(link);\n\
-         \t\tfileList.insertBefore(li, fileList.firstChild);\n\
-         \t\tif (countEl) {{ countEl.textContent = String(fileList.children.length); }}\n\
-         \t}}\n\
-         \tasync function uploadFiles(files, isPaste) {{\n\
-         \t\tif (!files || files.length === 0) return;\n\
-         \t\tvar list = Array.prototype.slice.call(files);\n\
-         \t\tfor (var i = 0; i < list.length; i++) {{\n\
-         \t\t\tvar file = list[i];\n\
-         \t\t\tvar uploadName = isPaste ? makePasteFilename(file) : (file.name || \"paste.png\");\n\
-         \t\t\tsetStatus(\"アップロード中 (\" + (i + 1) + \"/\" + list.length + \"): \" + uploadName + \" ...\", false);\n\
-         \t\t\tvar form = new FormData();\n\
-         \t\t\tform.append(\"csrf_token\", csrf);\n\
-         \t\t\tform.append(\"auto_rename\", \"1\");\n\
-         \t\t\tform.append(\"file\", file, uploadName);\n\
-         \t\t\ttry {{\n\
-         \t\t\t\tvar res = await fetch(\"/_admin/files/upload-json\", {{ method: \"POST\", body: form }});\n\
-         \t\t\t\tvar data = await res.json().catch(function () {{ return {{}}; }});\n\
-         \t\t\t\tif (!res.ok) {{\n\
-         \t\t\t\t\tsetStatus(\"失敗: \" + (data.error || (\"HTTP \" + res.status)), true);\n\
-         \t\t\t\t\treturn;\n\
-         \t\t\t\t}}\n\
-         \t\t\t\tinsertAtCursor(data.snippet);\n\
-         \t\t\t\tappendUploadedEntry(data);\n\
-         \t\t\t\tsetStatus(\"挿入しました: \" + data.filename, false);\n\
-         \t\t\t}} catch (err) {{\n\
-         \t\t\t\tsetStatus(\"通信エラー: \" + String(err), true);\n\
-         \t\t\t\treturn;\n\
+         \tfunction init() {{\n\
+         \t\tvar panel = document.querySelector(\".editor-attach[data-target='{}']\");\n\
+         \t\tif (!panel || panel.dataset.bound === \"1\") return;\n\
+         \t\tvar textarea = document.getElementById(panel.getAttribute(\"data-target\"));\n\
+         \t\tif (!textarea) return;\n\
+         \t\tpanel.dataset.bound = \"1\";\n\
+         \t\tvar csrf = panel.getAttribute(\"data-csrf\") || \"\";\n\
+         \t\tvar fileInput = panel.querySelector(\".editor-file-input\");\n\
+         \t\tvar statusEl = panel.querySelector(\".editor-attach-status\");\n\
+         \t\tvar fileList = panel.querySelector(\".editor-file-list\");\n\
+         \t\tvar countEl = panel.querySelector(\".editor-file-count\");\n\
+         \t\tvar emptyMsg = panel.querySelector(\".editor-no-files\");\n\
+         \t\tvar hasCursor = false;\n\
+         \t\tvar lastStart = 0;\n\
+         \t\tvar lastEnd = 0;\n\
+         \t\tfunction saveCursor() {{\n\
+         \t\t\tif (typeof textarea.selectionStart === \"number\") {{\n\
+         \t\t\t\thasCursor = true;\n\
+         \t\t\t\tlastStart = textarea.selectionStart;\n\
+         \t\t\t\tlastEnd = typeof textarea.selectionEnd === \"number\" ? textarea.selectionEnd : lastStart;\n\
          \t\t\t}}\n\
          \t\t}}\n\
-         \t}}\n\
+         \t\t[\"focus\", \"click\", \"keyup\", \"mouseup\", \"select\", \"input\"].forEach(function (ev) {{\n\
+         \t\t\ttextarea.addEventListener(ev, saveCursor);\n\
+         \t\t}});\n\
+         \t\tfunction setStatus(msg, isError) {{\n\
+         \t\t\tif (!statusEl) return;\n\
+         \t\t\tstatusEl.textContent = msg;\n\
+         \t\t\tif (isError) {{ statusEl.classList.add(\"is-error\"); }} else {{ statusEl.classList.remove(\"is-error\"); }}\n\
+         \t\t}}\n\
+         \t\tfunction insertAtCursor(snippet) {{\n\
+         \t\t\tvar start;\n\
+         \t\t\tvar end;\n\
+         \t\t\tif (document.activeElement === textarea && typeof textarea.selectionStart === \"number\") {{\n\
+         \t\t\t\tstart = textarea.selectionStart;\n\
+         \t\t\t\tend = typeof textarea.selectionEnd === \"number\" ? textarea.selectionEnd : start;\n\
+         \t\t\t}} else if (hasCursor) {{\n\
+         \t\t\t\tstart = lastStart;\n\
+         \t\t\t\tend = lastEnd;\n\
+         \t\t\t}} else {{\n\
+         \t\t\t\tstart = textarea.value.length;\n\
+         \t\t\t\tend = start;\n\
+         \t\t\t}}\n\
+         \t\t\tvar before = textarea.value.slice(0, start);\n\
+         \t\t\tvar after = textarea.value.slice(end);\n\
+         \t\t\tvar prefix = before.length > 0 && !before.endsWith(\"\\n\") ? \"\\n\" : \"\";\n\
+         \t\t\tvar suffix = after.length > 0 && !after.startsWith(\"\\n\") ? \"\\n\" : \"\";\n\
+         \t\t\tvar insertion = prefix + snippet + suffix;\n\
+         \t\t\ttextarea.value = before + insertion + after;\n\
+         \t\t\tvar pos = before.length + insertion.length;\n\
+         \t\t\thasCursor = true;\n\
+         \t\t\tlastStart = pos;\n\
+         \t\t\tlastEnd = pos;\n\
+         \t\t\ttextarea.focus();\n\
+         \t\t\ttextarea.setSelectionRange(pos, pos);\n\
+         \t\t}}\n\
+         \t\tfunction pad2(n) {{ return n < 10 ? \"0\" + n : String(n); }}\n\
+         \t\tfunction makePasteFilename(file) {{\n\
+         \t\t\tvar orig = file && file.name ? file.name : \"\";\n\
+         \t\t\tif (orig && !/^(image\\.(png|jpe?g|gif|webp)|blob)$/i.test(orig)) {{ return orig; }}\n\
+         \t\t\tvar d = new Date();\n\
+         \t\t\tvar stamp = d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + \"-\" + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds());\n\
+         \t\t\tvar ext = \"png\";\n\
+         \t\t\tif (file && file.type) {{\n\
+         \t\t\t\tif (file.type === \"image/jpeg\") ext = \"jpg\";\n\
+         \t\t\t\telse if (file.type === \"image/gif\") ext = \"gif\";\n\
+         \t\t\t\telse if (file.type === \"image/webp\") ext = \"webp\";\n\
+         \t\t\t}}\n\
+         \t\t\treturn \"paste-\" + stamp + \".\" + ext;\n\
+         \t\t}}\n\
+         \t\tfunction appendUploadedEntry(item) {{\n\
+         \t\t\tif (!fileList) return;\n\
+         \t\t\tif (emptyMsg) {{ emptyMsg.style.display = \"none\"; }}\n\
+         \t\t\tvar li = document.createElement(\"li\");\n\
+         \t\t\tvar btn = document.createElement(\"button\");\n\
+         \t\t\tbtn.type = \"button\";\n\
+         \t\t\tbtn.className = \"link-btn editor-insert-btn\";\n\
+         \t\t\tbtn.setAttribute(\"data-snippet\", item.snippet);\n\
+         \t\t\tbtn.textContent = \"挿入\";\n\
+         \t\t\tvar link = document.createElement(\"a\");\n\
+         \t\t\tlink.href = item.url;\n\
+         \t\t\tlink.target = \"_blank\";\n\
+         \t\t\tlink.rel = \"noopener noreferrer\";\n\
+         \t\t\tlink.textContent = item.filename;\n\
+         \t\t\tli.appendChild(btn);\n\
+         \t\t\tli.appendChild(document.createTextNode(\" \"));\n\
+         \t\t\tli.appendChild(link);\n\
+         \t\t\tfileList.insertBefore(li, fileList.firstChild);\n\
+         \t\t\tif (countEl) {{ countEl.textContent = String(fileList.children.length); }}\n\
+         \t\t}}\n\
+         \t\tasync function uploadFiles(files, isPaste) {{\n\
+         \t\t\tif (!files || files.length === 0) return;\n\
+         \t\t\tvar list = Array.prototype.slice.call(files);\n\
+         \t\t\tfor (var i = 0; i < list.length; i++) {{\n\
+         \t\t\t\tvar file = list[i];\n\
+         \t\t\t\tvar uploadName = isPaste ? makePasteFilename(file) : (file.name || \"paste.png\");\n\
+         \t\t\t\tsetStatus(\"アップロード中 (\" + (i + 1) + \"/\" + list.length + \"): \" + uploadName + \" ...\", false);\n\
+         \t\t\t\tvar form = new FormData();\n\
+         \t\t\t\tform.append(\"csrf_token\", csrf);\n\
+         \t\t\t\tform.append(\"auto_rename\", \"1\");\n\
+         \t\t\t\tform.append(\"file\", file, uploadName);\n\
+         \t\t\t\ttry {{\n\
+         \t\t\t\t\tvar res = await fetch(\"/_admin/files/upload-json\", {{ method: \"POST\", body: form, credentials: \"same-origin\" }});\n\
+         \t\t\t\t\tvar data = await res.json().catch(function () {{ return {{}}; }});\n\
+         \t\t\t\t\tif (!res.ok) {{\n\
+         \t\t\t\t\t\tsetStatus(\"失敗: \" + (data.error || (\"HTTP \" + res.status)), true);\n\
+         \t\t\t\t\t\treturn;\n\
+         \t\t\t\t\t}}\n\
+         \t\t\t\t\tinsertAtCursor(data.snippet);\n\
+         \t\t\t\t\tappendUploadedEntry(data);\n\
+         \t\t\t\t\tsetStatus(\"挿入しました: \" + data.filename, false);\n\
+         \t\t\t\t}} catch (err) {{\n\
+         \t\t\t\t\tsetStatus(\"通信エラー: \" + String(err), true);\n\
+         \t\t\t\t\treturn;\n\
+         \t\t\t\t}}\n\
+         \t\t\t}}\n\
+         \t\t}}\n\
          \tif (fileInput) {{\n\
-         \t\tfileInput.addEventListener(\"change\", function () {{\n\
+         \t\tfileInput.addEventListener(\"change\", async function () {{\n\
          \t\t\tif (fileInput.files && fileInput.files.length > 0) {{\n\
-         \t\t\t\tuploadFiles(fileInput.files, false);\n\
-         \t\t\t\tfileInput.value = \"\";\n\
+         \t\t\t\ttry {{\n\
+         \t\t\t\t\tawait uploadFiles(fileInput.files, false);\n\
+         \t\t\t\t}} finally {{\n\
+         \t\t\t\t\tfileInput.value = \"\";\n\
+         \t\t\t\t}}\n\
          \t\t\t}}\n\
          \t\t}});\n\
          \t}}\n\
@@ -419,6 +450,7 @@ pub fn render_editor_attachment_panel(
          \t\t}}\n\
          \t\tif (files.length > 0) {{\n\
          \t\t\te.preventDefault();\n\
+         \t\t\tsaveCursor();\n\
          \t\t\tuploadFiles(files, true);\n\
          \t\t}}\n\
          \t}});\n\
@@ -436,6 +468,12 @@ pub fn render_editor_attachment_panel(
          \t\t\tuploadFiles(e.dataTransfer.files, false);\n\
          \t\t}}\n\
          \t}});\n\
+         \t}}\n\
+         \tif (document.readyState === \"loading\") {{\n\
+         \t\tdocument.addEventListener(\"DOMContentLoaded\", init);\n\
+         \t}} else {{\n\
+         \t\tinit();\n\
+         \t}}\n\
          }})();\n\
          </script>\n",
         escape_html(textarea_id),

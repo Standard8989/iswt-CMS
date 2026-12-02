@@ -595,9 +595,9 @@ fn render_editor_page(
 
     let attach_panel = render_editor_attachment_panel(state, session, "markdown");
     body.push_str(&format!(
-        "<p><label for='markdown'>本文 (Markdown):</label><br>\n\
+        "<p><label for='markdown'>本文 (Markdown):</label></p>\n\
          {attach_panel}\
-         <textarea id='markdown' name='markdown' class='editor'>{}</textarea><br>\n\
+         <p><textarea id='markdown' name='markdown' class='editor'>{}</textarea><br>\n\
          <small>差し込みタグ: <code>{{{{recent}}}}</code> / <code>{{{{recent:10}}}}</code>（最近の更新）、\
          <code>{{{{pagelist}}}}</code>（ページ一覧）、<code>{{{{calendar}}}}</code>（月間カレンダー）、\
          <code>{{{{tags}}}}</code>（タグ一覧）、<code>{{{{search}}}}</code>（検索窓）、\
@@ -1149,9 +1149,9 @@ fn render_diary_html(
          <input id='title' name='title' type='text' size='48' value='{}' placeholder='例: Axum で検索を作った話'></p>\n\
          <p><label for='tags'>タグ (カンマ区切り):</label><br>\n\
          <input id='tags' name='tags' type='text' size='48' value='{}' placeholder='例: diary, rust, axum'></p>\n\
-         <p><label for='body'>本文 (Markdown):</label><br>\n\
+         <p><label for='body'>本文 (Markdown):</label></p>\n\
          {attach_panel}\
-         <textarea id='body' name='body' class='editor'>{}</textarea></p>\n\
+         <p><textarea id='body' name='body' class='editor'>{}</textarea></p>\n\
          <p><input type='submit' value='保存する'></p>\n\
          </form>\n",
         escape_html(&session.csrf_token),
