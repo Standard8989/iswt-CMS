@@ -22,7 +22,7 @@ use crate::{
     build_app,
     content::{PageSummary, is_valid_diary_date, normalize_slug, normalize_writable_slug},
     counter::{CounterState, base64_encode, render_counter_svg},
-    render::{WidgetContext, render_markdown, render_markdown_with_widgets},
+    render::{WidgetContext, app_version_label, render_markdown, render_markdown_with_widgets},
     site::{SiteConfigState, normalize_dir_key},
     upload::{resolve_unique_upload_filename, sanitize_upload_filename},
 };
@@ -1347,6 +1347,11 @@ async fn layout_includes_cache_busted_css_link_and_serves_with_query() {
     let (css_status, css_body) = send_get(&app, css_url, None).await;
     assert_eq!(css_status, StatusCode::OK);
     assert!(css_body.contains("color: #002"));
+
+    // フッターにバージョン表記（例: `v0.1.0+xxxxxxx`）が表示される
+    let expected_ver = app_version_label();
+    assert!(expected_ver.starts_with(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    assert!(html.contains(&format!("(powered by iswt-CMS {expected_ver})")));
 }
 
 #[test]

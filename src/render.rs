@@ -145,11 +145,13 @@ pub fn render_layout_for_page(
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(1);
+    let app_version = app_version_label();
 
     let rendered = tmpl.render(context!(
         site_title => site_meta.site_title.as_str(),
         site_comment => site_meta.site_comment.as_str(),
         author => state.author.as_str(),
+        app_version => app_version,
         page_title => page.page_title,
         show_breadcrumbs => page.show_breadcrumbs,
         left_html => left_html,
@@ -173,6 +175,15 @@ pub fn render_layout_for_page(
             format!("Template render error: {err}"),
         )
             .into_response(),
+    }
+}
+
+/// `Cargo.toml` のバージョンと `build.rs` が埋め込んだ Git 短縮ハッシュから表示用バージョン文字列を作る。
+pub fn app_version_label() -> String {
+    let pkg = env!("CARGO_PKG_VERSION");
+    match option_env!("ISWT_GIT_HASH").filter(|s| !s.is_empty()) {
+        Some(hash) => format!("v{pkg}+{hash}"),
+        None => format!("v{pkg}"),
     }
 }
 
