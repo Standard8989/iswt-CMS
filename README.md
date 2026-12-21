@@ -19,6 +19,7 @@ Kukiki-（Perl CGI）から移行するために作成中の、Rust 製軽量 CM
 - `static/counter/` — カウンター用テーマ画像配置先（`.gitignore` 対象。`0..9.{gif,png}` と任意の `_start`/`_end` に対応、未配置時は内蔵レトロ SVG を描画）
 - `content/` — Markdown（`.md`）記事データ（`.gitignore` 対象。初期雛形は `content.example/`）
 - `content.example/` — 初回セットアップ用の記事・左右ペイン見本
+- [MARKDOWN.md](./MARKDOWN.md) — 記事執筆用の Markdown・拡張構文・独自ウィジェット一覧
 
 ## 初期設定（新規クローン・本番配置時）
 
