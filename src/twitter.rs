@@ -839,7 +839,7 @@ fn extract_twitter_diary_prose(markdown: &str) -> String {
             lines.push(line);
         }
     }
-    truncate_chars(&lines.join("\n"), 450)
+    truncate_chars(&lines.join("\n"), 1000)
 }
 
 fn clean_regular_diary_excerpt(markdown: &str) -> String {
@@ -853,7 +853,7 @@ fn clean_regular_diary_excerpt(markdown: &str) -> String {
         }
         out.push(line);
     }
-    truncate_chars(&out.join("\n"), 320)
+    truncate_chars(&out.join("\n"), 1200)
 }
 
 /// 対象日 (`target_day`) より前の過去日について、直近の Twitter 日記・通常日記・未生成ツイートを収集する。
@@ -884,7 +884,7 @@ pub fn collect_past_diary_context(
             }
         }
         items.sort_by(|a, b| b.0.cmp(&a.0));
-        for (day, path) in items.into_iter().take(4) {
+        for (day, path) in items.into_iter().take(10) {
             if let Ok(md) = fs::read_to_string(&path) {
                 let prose = extract_twitter_diary_prose(&md);
                 if !prose.is_empty() {
@@ -904,16 +904,16 @@ pub fn collect_past_diary_context(
         })
         .collect();
     missing_days.sort_by(|a, b| b.0.cmp(&a.0));
-    for (day, items) in missing_days.into_iter().take(2) {
+    for (day, items) in missing_days.into_iter().take(4) {
         let lines: Vec<String> = items
             .into_iter()
-            .take(8)
+            .take(20)
             .map(|t| {
                 format!(
                     "[{}] @{}: {}",
                     format_tweet_hhmm_jst(&t.created_at),
                     t.handle,
-                    truncate_chars(&t.text.replace('\n', " / "), 120)
+                    truncate_chars(&t.text.replace('\n', " / "), 200)
                 )
             })
             .collect();
@@ -940,7 +940,7 @@ pub fn collect_past_diary_context(
             }
         }
         items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (date, stem, path) in items.into_iter().take(3) {
+        for (date, stem, path) in items.into_iter().take(7) {
             if let Ok(md) = fs::read_to_string(&path) {
                 let title = extract_title(&md).unwrap_or(stem);
                 let excerpt = clean_regular_diary_excerpt(&md);
@@ -967,7 +967,7 @@ pub fn build_openkodo_prompts(
          - 基本的には優しく健気でお兄ちゃん思いですが、照れ隠しで少しツンとしたり小生意気なツッコミを入れたりします。本当にお兄ちゃんが疲れていたり頑張っている時は、照れを引っ込めて素直に寄り添い労わってください。\n\
          - 文章の途中に、日記を書いているゆいの自然な仕草・気持ち描写を `（こっそりメモを取りながら）` のように少し混ぜても構いません（やりすぎず読み物として自然に）。\n\n\
          構成とボリューム:\n\
-         - 『本日のツイートログ』だけでなく、『最近の過去の日記・直近の流れ』も踏まえて、「こないだの続き」「最近の様子」なども繋げながら、その日のお兄ちゃんの一日の様子・頑張り・面白かった言動・生活リズムへの気遣いなどを **400〜800文字程度（3〜4 段落）** のしっかりした読みごたえある日記として書いてください。\n\
+         - 『本日のツイートログ』だけでなく、『最近の過去の日記・直近の流れ』もしっかり読み込んで、「数日前にやっていた〇〇の続き」「最近のお兄ちゃんの傾向や生活リズム」なども自然に繋げながら、その日のお兄ちゃんの一日の様子・頑張り・面白かった言動・体調や夜更かしへの気遣いなどを **500〜1,000文字程度（3〜5 段落）** の読みごたえある観察日記として書いてください。\n\
          - 出力は日記本文のテキストのみとし、Markdown の見出し (`#` や `##`) やメタ前置きは書かないでください。\n\
          - ツイートや過去の日記に書かれていない事実や個人情報は推測で捏造しないでください。",
     );
@@ -1056,13 +1056,13 @@ pub async fn request_openkodo_summary(
             { "role": "user", "content": user }
         ],
         "temperature": 0.65,
-        "max_tokens": 1600
+        "max_tokens": 4096
     });
 
     let resp = client
         .post(&endpoint)
         .bearer_auth(params.api_key)
-        .timeout(StdDuration::from_secs(45))
+        .timeout(StdDuration::from_secs(90))
         .json(&body)
         .send()
         .await

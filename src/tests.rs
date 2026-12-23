@@ -1879,11 +1879,11 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     {
         let reqs = captured_requests.lock().unwrap();
         assert_eq!(reqs.len(), 1);
-        assert!(reqs[0]["max_tokens"].as_u64().unwrap_or(0) >= 1200);
+        assert!(reqs[0]["max_tokens"].as_u64().unwrap_or(0) >= 4096);
         let sys_prompt = reqs[0]["messages"][0]["content"].as_str().unwrap();
         let user_prompt = reqs[0]["messages"][1]["content"].as_str().unwrap();
         assert!(sys_prompt.contains("結衣（ゆい）"));
-        assert!(sys_prompt.contains("400〜800文字"));
+        assert!(sys_prompt.contains("500〜1,000文字"));
         assert!(user_prompt.contains("一昨日の夜、お兄ちゃんは仕様を悩んでた。"));
         assert!(user_prompt.contains("Docker移行日記"));
         assert!(!user_prompt.contains("未来のネタバレは参照されないはず。"));
