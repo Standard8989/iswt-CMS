@@ -435,6 +435,12 @@ div.entry > table {
 	margin-left: 0.8em;
 	margin-right: 0.8em;
 }
+div.entry > ul,
+div.entry > ol {
+	/* `div.ccenter ul` の `padding: 0` のまま `margin-left: 0.8em` に上書きすると、
+	   outside の黒丸・番号が `.entry` の青枠外へ飛び出るため内側パディングを確保する */
+	padding-left: 1.6em;
+}
 div.entry > table {
 	width: calc(100% - 1.6em);
 }
