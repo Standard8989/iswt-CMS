@@ -1285,12 +1285,13 @@ fn render_twitter_admin_page(
     let grouped = group_tweets_by_day(&inbox.tweets, cfg.cutoff_hour);
 
     let mut body = String::from(
-        "<h1>Twitter 日記管理</h1>\n\
+        "<div class=\"entry\">\n\
+         <h2>Twitter 日記管理</h2>\n\
          <p><a href=\"/twitter/\">公開中の Twitter 日記一覧を見る</a></p>\n",
     );
 
     if let Some((kind, msg)) = notice {
-        let cls = if kind == "ok" { "notice ok" } else { "notice error" };
+        let cls = if kind == "ok" { "notice" } else { "notice error" };
         body.push_str(&format!("<div class=\"{cls}\">{}</div>\n", escape_html(&msg)));
     }
 
@@ -1304,24 +1305,22 @@ fn render_twitter_admin_page(
     let api_token_status = if state.twitter_env.api_token.is_some() {
         "<strong>設定済み</strong>"
     } else {
-        "<span class=\"error-text\">未設定</span>（<code>ISWT_API_TOKEN</code> を設定すると拡張機能 API が有効になります）"
+        "<strong>未設定</strong>（<code>ISWT_API_TOKEN</code> を設定すると拡張機能 API が有効になります）"
     };
     let openkodo_status = if state.twitter_env.openkodo_api_key.is_some() {
         "<strong>設定済み</strong>"
     } else {
-        "<span class=\"error-text\">未設定</span>（<code>OPENKODO_API_KEY</code> を設定すると自動要約が有効になります）"
+        "<strong>未設定</strong>（<code>OPENKODO_API_KEY</code> を設定すると自動要約が有効になります）"
     };
 
     body.push_str(&format!(
-        "<div class=\"entry\">\n\
-         <h2>接続・環境変数ステータス</h2>\n\
+        "<h3>接続・環境変数ステータス</h3>\n\
          <ul>\n\
            <li>拡張機能 API トークン (<code>ISWT_API_TOKEN</code>): {api_token_status}</li>\n\
            <li>OpenKodo API キー (<code>OPENKODO_API_KEY</code>): {openkodo_status}</li>\n\
            <li>OpenKodo Base URL: <code>{}</code></li>\n\
            <li>現在の集計対象日 (JST {:02}:00 区切り): <code>{}</code></li>\n\
-         </ul>\n\
-         </div>\n",
+         </ul>\n",
         escape_html(&state.twitter_env.openkodo_base_url),
         cfg.cutoff_hour,
         active_day.format("%Y-%m-%d"),
@@ -1334,24 +1333,24 @@ fn render_twitter_admin_page(
     let handles_text = cfg.handles.join(", ");
 
     body.push_str(&format!(
-        "<form class=\"cms-form\" method=\"post\" action=\"/_admin/twitter\">\n\
+        "<h3>収集・まとめ設定（拡張機能へ自動同期）</h3>\n\
+         <form class=\"cms-form\" method=\"post\" action=\"/_admin/twitter\">\n\
          <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
-         <h2>収集・まとめ設定（拡張機能へ自動同期）</h2>\n\
-         <p><label><input type=\"checkbox\" name=\"enabled\" value=\"1\"{enabled_checked}> Twitter 日記の収集・自動生成を有効にする</label></p>\n\
+         <p><label class=\"check-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{enabled_checked}> Twitter 日記の収集・自動生成を有効にする</label></p>\n\
          <p><label for=\"tw-handles\">対象ハンドル（<code>@</code> なし・カンマ区切り）:</label><br>\n\
-         <input id=\"tw-handles\" type=\"text\" name=\"handles\" size=\"60\" value=\"{}\"></p>\n\
+         <input id=\"tw-handles\" type=\"text\" name=\"handles\" size=\"56\" value=\"{}\"></p>\n\
          <p>\n\
-           <label><input type=\"checkbox\" name=\"include_quotes\" value=\"1\"{quotes_checked}> 引用ツイート（引用元の本文/リンク）を含める</label><br>\n\
-           <label><input type=\"checkbox\" name=\"include_replies\" value=\"1\"{replies_checked}> リプライを含める</label><br>\n\
-           <label><input type=\"checkbox\" name=\"include_retweets\" value=\"1\"{retweets_checked}> リポスト (RT) を含める</label>\n\
+           <label class=\"check-label\"><input type=\"checkbox\" name=\"include_quotes\" value=\"1\"{quotes_checked}> 引用ツイート（引用元の本文/リンク）を含める</label><br>\n\
+           <label class=\"check-label\"><input type=\"checkbox\" name=\"include_replies\" value=\"1\"{replies_checked}> リプライを含める</label><br>\n\
+           <label class=\"check-label\"><input type=\"checkbox\" name=\"include_retweets\" value=\"1\"{retweets_checked}> リポスト (RT) を含める</label>\n\
          </p>\n\
-         <p><label for=\"tw-cutoff\">1日の区切り時刻（JST・0〜23 時）:</label>\n\
-         <input id=\"tw-cutoff\" type=\"number\" name=\"cutoff_hour\" min=\"0\" max=\"23\" value=\"{}\"> 時\n\
+         <p><label for=\"tw-cutoff\">1日の区切り時刻（JST・0〜23 時）:</label><br>\n\
+         <input id=\"tw-cutoff\" type=\"number\" name=\"cutoff_hour\" min=\"0\" max=\"23\" value=\"{}\"> 時 \
          <small>（例: 7 時なら 当日 07:00 〜 翌日 06:59 JST を 1 日分として集計）</small></p>\n\
          <p><label for=\"tw-model\">OpenKodo モデル名:</label><br>\n\
          <input id=\"tw-model\" type=\"text\" name=\"openkodo_model\" size=\"40\" value=\"{}\"></p>\n\
          <p><label for=\"tw-prompt\">追加プロンプト（任意）:</label><br>\n\
-         <textarea id=\"tw-prompt\" name=\"extra_prompt\" rows=\"3\" cols=\"60\">{}</textarea></p>\n\
+         <textarea id=\"tw-prompt\" name=\"extra_prompt\" rows=\"3\" cols=\"56\">{}</textarea></p>\n\
          <p><input type=\"submit\" value=\"設定を保存する\"></p>\n\
          </form>\n",
         escape_html(&session.csrf_token),
@@ -1361,12 +1360,12 @@ fn render_twitter_admin_page(
         escape_html(&cfg.extra_prompt),
     ));
 
-    body.push_str("<h2>日別まとめステータス・手動生成</h2>\n");
+    body.push_str("<h3>日別まとめステータス・手動生成</h3>\n");
     if grouped.is_empty() {
         body.push_str("<p>まだ受信済みのツイートはありません。Edge / Firefox 拡張機能から X を閲覧するとここへ集まります。</p>\n");
     } else {
         body.push_str(
-            "<table border=\"1\" cellpadding=\"5\" cellspacing=\"0\">\n\
+            "<table>\n\
              <thead><tr><th>日付</th><th>集計期間</th><th>件数</th><th>状態</th><th>操作</th></tr></thead>\n\
              <tbody>\n",
         );
@@ -1419,7 +1418,7 @@ fn render_twitter_admin_page(
     }
 
     if !inbox.tweets.is_empty() {
-        body.push_str("<h2>最近取り込んだツイート（新しい順 15 件）</h2>\n<ul>\n");
+        body.push_str("<h3>最近取り込んだツイート（新しい順 15 件）</h3>\n<ul>\n");
         for item in inbox.tweets.iter().rev().take(15) {
             let preview: String = item.text.chars().take(80).collect();
             let browser = item.source_browser.as_deref().unwrap_or("-");
@@ -1434,6 +1433,8 @@ fn render_twitter_admin_page(
         }
         body.push_str("</ul>\n");
     }
+
+    body.push_str("</div>\n");
 
     render_layout(
         state,

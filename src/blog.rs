@@ -367,7 +367,7 @@ pub fn render_page_meta_bar(
 pub fn render_search_box_html() -> String {
     String::from(
         "<form class=\"search-box\" method=\"get\" action=\"/search\">\n\
-         <input type=\"text\" name=\"q\" placeholder=\"サイト内検索 / tag:rust\" aria-label=\"サイト内検索\">\n\
+         <input type=\"text\" name=\"q\" placeholder=\"検索 / tag:rust\" aria-label=\"サイト内検索\">\n\
          <button type=\"submit\">検索</button>\n\
          </form>\n",
     )

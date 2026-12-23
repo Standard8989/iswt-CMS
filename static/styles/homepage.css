@@ -429,9 +429,14 @@ div.entry h2 {
 }
 div.entry > p,
 div.entry > ul,
-div.entry > ol {
+div.entry > ol,
+div.entry > h3,
+div.entry > table {
 	margin-left: 0.8em;
 	margin-right: 0.8em;
+}
+div.entry > table {
+	width: calc(100% - 1.6em);
 }
 
 div.right {
@@ -456,15 +461,23 @@ form.cms-form p {
 form.cms-form label {
 	font-weight: bold;
 }
+form.cms-form label.check-label {
+	font-weight: normal;
+}
 form.cms-form input[type="text"],
 form.cms-form input[type="password"],
 form.cms-form input[type="date"],
+form.cms-form input[type="number"],
+form.cms-form input[type="url"],
+form.cms-form select,
 form.cms-form textarea {
 	border: 1px solid #99d;
 	background-color: #fff;
 	color: #002;
 	padding: 3px 5px;
 	font-size: 0.95em;
+	max-width: 100%;
+	box-sizing: border-box;
 }
 form.cms-form textarea.editor {
 	width: 100%;
