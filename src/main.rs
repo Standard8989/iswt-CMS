@@ -46,7 +46,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use crate::{
     auth::AuthState,
     counter::CounterState,
-    site::SiteConfigState,
+    site::{SiteConfigState, SiteLayoutState},
     twitter::{TwitterConfigState, TwitterInboxState, TwitterRuntimeEnv},
 };
 
@@ -60,6 +60,7 @@ pub struct AppState {
     pub auth: AuthState,
     pub counter: CounterState,
     pub site_config: SiteConfigState,
+    pub site_layout: SiteLayoutState,
     pub twitter_env: TwitterRuntimeEnv,
     pub twitter_config: TwitterConfigState,
     pub twitter_inbox: TwitterInboxState,
@@ -120,6 +121,7 @@ async fn main() {
         "Standard",
         "Standard's homepage",
     );
+    let site_layout = SiteLayoutState::load(PathBuf::from("data/layout_config.json"));
     let twitter_env = TwitterRuntimeEnv::load_from_env();
     let twitter_config = TwitterConfigState::load(PathBuf::from("data/twitter_config.json"), &twitter_env);
     let twitter_inbox = TwitterInboxState::load(PathBuf::from("data/twitter_inbox.json"));
@@ -133,6 +135,7 @@ async fn main() {
         auth,
         counter,
         site_config,
+        site_layout,
         twitter_env,
         twitter_config,
         twitter_inbox,
@@ -189,6 +192,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             get(site::show_site_admin).post(site::post_save_site),
         )
         .route("/_admin/site/delete", post(site::post_delete_site))
+        .route("/_admin/site/layout", post(site::post_save_layout))
         // Twitter 日記管理・ブラウザ拡張向け API
         .route(
             "/_admin/twitter",

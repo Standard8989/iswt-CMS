@@ -967,8 +967,10 @@ pub fn build_openkodo_prompts(
          - 基本的には優しく健気でお兄ちゃん思いですが、照れ隠しで少しツンとしたり小生意気なツッコミを入れたりします。本当にお兄ちゃんが疲れていたり頑張っている時は、照れを引っ込めて素直に寄り添い労わってください。\n\
          - 文章の途中に、日記を書いているゆいの自然な仕草・気持ち描写を `（こっそりメモを取りながら）` のように少し混ぜても構いません（やりすぎず読み物として自然に）。\n\n\
          構成とボリューム:\n\
-         - 『本日のツイートログ』だけでなく、『最近の過去の日記・直近の流れ』もしっかり読み込んで、「数日前にやっていた〇〇の続き」「最近のお兄ちゃんの傾向や生活リズム」なども自然に繋げながら、その日のお兄ちゃんの一日の様子・頑張り・面白かった言動・体調や夜更かしへの気遣いなどを **500〜1,000文字程度（3〜5 段落）** の読みごたえある観察日記として書いてください。\n\
-         - 出力は日記本文のテキストのみとし、Markdown の見出し (`#` や `##`) やメタ前置きは書かないでください。\n\
+         - **1 行目**に必ず `TITLE: ` に続けて、その日のお兄ちゃんの様子や出来事を表す短いタイトル（**8〜20 文字程度**、カギ括弧 `「」` は不要、例: `TITLE: バケツプリンと深夜の実装`）を書いてください。\n\
+         - **2 行目**は空行にし、**3 行目以降**に『ゆいの日記』本文を書いてください。\n\
+         - 本文は『本日のツイートログ』だけでなく、『最近の過去の日記・直近の流れ』もしっかり読み込んで、「数日前にやっていた〇〇の続き」「最近のお兄ちゃんの傾向や生活リズム」なども自然に繋げながら、その日のお兄ちゃんの一日の様子・頑張り・面白かった言動・体調や夜更かしへの気遣いなどを **500〜1,000文字程度（3〜5 段落）** の読みごたえある観察日記として書いてください。\n\
+         - 本文出力には Markdown の見出し (`#` や `##`) やメタ前置きを書かないでください。\n\
          - ツイートや過去の日記に書かれていない事実や個人情報は推測で捏造しないでください。",
     );
     if !extra_prompt.trim().is_empty() {
@@ -1042,10 +1044,93 @@ pub struct OpenKodoSummaryRequest<'a> {
     pub extra_prompt: &'a str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeneratedDiary {
+    pub title: String,
+    pub body: String,
+}
+
+fn sanitize_diary_title(raw: &str) -> String {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .trim_matches(|c| matches!(c, '「' | '」' | '『' | '』' | '"' | '\''))
+        .replace("<!--", "")
+        .replace(['<', '>', '{', '}'], "");
+    let one_line: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&one_line, 36)
+}
+
+fn fallback_title_from_tweets(tweets: &[TweetItem]) -> String {
+    for t in tweets {
+        let one_line: String = t.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed = one_line
+            .trim()
+            .trim_matches(|c| matches!(c, '「' | '」' | '『' | '』' | '"' | '\''));
+        if !trimmed.is_empty() {
+            let clean = sanitize_diary_title(trimmed);
+            if !clean.is_empty() {
+                return truncate_chars(&clean, 18);
+            }
+        }
+    }
+    "お兄ちゃんのTwitter日記".to_string()
+}
+
+/// OpenKodo 応答テキストから 1 行目の `TITLE: ...` と残りの『ゆいの日記』本文を分離する。
+pub fn parse_generated_diary(raw: &str, tweets: &[TweetItem]) -> Option<GeneratedDiary> {
+    let lines: Vec<&str> = raw.trim().lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut extracted_title: Option<String> = None;
+    let mut body_start_idx = 0usize;
+
+    for (idx, line) in lines.iter().enumerate().take(4) {
+        let t = line.trim().trim_start_matches('#').trim();
+        let rest_opt = t
+            .strip_prefix("TITLE:")
+            .or_else(|| t.strip_prefix("TITLE："))
+            .or_else(|| t.strip_prefix("title:"))
+            .or_else(|| t.strip_prefix("タイトル:"))
+            .or_else(|| t.strip_prefix("タイトル："));
+        if let Some(rest) = rest_opt {
+            let title = sanitize_diary_title(rest);
+            if !title.is_empty() {
+                extracted_title = Some(title);
+            }
+            body_start_idx = idx + 1;
+            break;
+        }
+    }
+
+    // 区切り線 (`---`) や先頭空行だけ軽く読み飛ばして本文を整える
+    let mut body_lines = Vec::new();
+    let mut skipped_leading = false;
+    for line in &lines[body_start_idx..] {
+        let t = line.trim();
+        if !skipped_leading && (t.is_empty() || t == "---") {
+            continue;
+        }
+        skipped_leading = true;
+        body_lines.push(*line);
+    }
+
+    let body = sanitize_summary_text(&body_lines.join("\n"));
+    if body.is_empty() {
+        return None;
+    }
+
+    let title = extracted_title.unwrap_or_else(|| fallback_title_from_tweets(tweets));
+    Some(GeneratedDiary { title, body })
+}
+
 pub async fn request_openkodo_summary(
     client: &reqwest::Client,
     params: &OpenKodoSummaryRequest<'_>,
-) -> Result<String, String> {
+) -> Result<GeneratedDiary, String> {
     let (system, user) =
         build_openkodo_prompts(params.day, params.tweets, params.past, params.extra_prompt);
     let endpoint = format!("{}/chat/completions", params.base_url.trim_end_matches('/'));
@@ -1082,17 +1167,16 @@ pub async fn request_openkodo_summary(
     let parsed: OpenKodoChatResponse = serde_json::from_str(&raw_text)
         .map_err(|e| format!("OpenKodo API JSON パース失敗: {e}"))?;
 
-    let content = parsed
+    let generated = parsed
         .choices
         .and_then(|c| c.into_iter().next())
         .and_then(|c| c.message)
         .and_then(|m| m.content)
         .and_then(|v| extract_openkodo_content(&v))
-        .map(|s| sanitize_summary_text(&s))
-        .filter(|s| !s.is_empty())
+        .and_then(|s| parse_generated_diary(&s, params.tweets))
         .ok_or_else(|| "OpenKodo API から空の応答が返りました".to_string())?;
 
-    Ok(content)
+    Ok(generated)
 }
 
 /// 方式②（ゆいの観察日記＋時系列ツイートログ）の Markdown を組み立てる。
@@ -1100,7 +1184,7 @@ pub fn format_twitter_diary_markdown(
     day: NaiveDate,
     cutoff_hour: u8,
     tweets: &[TweetItem],
-    summary: &str,
+    generated: &GeneratedDiary,
 ) -> String {
     let day_str = day.format("%Y-%m-%d").to_string();
     let mut tags = vec!["twitter-diary".to_string()];
@@ -1109,9 +1193,14 @@ pub fn format_twitter_diary_markdown(
             tags.push(item.handle.clone());
         }
     }
+    let clean_title = if generated.title.trim().is_empty() {
+        "お兄ちゃんのTwitter日記".to_string()
+    } else {
+        sanitize_diary_title(&generated.title)
+    };
 
     let mut md = format!(
-        "# {day_str} の Twitter 日記\n\
+        "# {day_str}「{clean_title}」\n\
          <!-- tags: {} -->\n\n\
          > 集計期間: {}（対象: {} 件）\n\n\
          ## ゆいの日記\n\n\
@@ -1120,7 +1209,7 @@ pub fn format_twitter_diary_markdown(
         tags.join(", "),
         day_window_label(day, cutoff_hour),
         tweets.len(),
-        sanitize_summary_text(summary),
+        sanitize_summary_text(&generated.body),
     );
 
     for item in tweets {
@@ -1213,7 +1302,7 @@ pub async fn summarize_and_write_day(
 
     let past_ctx = collect_past_diary_context(&state.content_dir, day_str, &inbox, cfg.cutoff_hour);
 
-    let summary = request_openkodo_summary(
+    let generated = request_openkodo_summary(
         client,
         &OpenKodoSummaryRequest {
             base_url: &state.twitter_env.openkodo_base_url,
@@ -1227,7 +1316,7 @@ pub async fn summarize_and_write_day(
     )
     .await?;
 
-    let markdown = format_twitter_diary_markdown(day, cfg.cutoff_hour, &tweets, &summary);
+    let markdown = format_twitter_diary_markdown(day, cfg.cutoff_hour, &tweets, &generated);
     let slug = format!("twitter/{day_str}");
     let target_path = state.content_dir.join(format!("{slug}.md"));
     write_atomic(&target_path, markdown.as_bytes())

@@ -74,7 +74,7 @@
 </div>
 {% endif %}
 
-<div class="cwrap">
+<div class="cwrap {{ pane_mode_class }}" style="--cleft-width: {{ left_pane_width }}; --cright-width: {{ right_pane_width }};">
 	<div class="cleft">
 		{# `| safe` フィルタは自動 HTML エスケープを無効化する。
 		   すでに安全な HTML に変換済みの変数にだけ使い、外部ユーザーの生入力には絶対使わない #}

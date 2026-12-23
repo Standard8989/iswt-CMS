@@ -152,6 +152,8 @@ pub fn render_layout_for_page(
         .map(|d| d.as_secs())
         .unwrap_or(1);
     let app_version = app_version_label();
+    let layout_cfg = state.site_layout.get();
+    let pane_mode_class = layout_cfg.pane_mode_class();
 
     let rendered = tmpl.render(context!(
         site_title => site_meta.site_title.as_str(),
@@ -167,6 +169,9 @@ pub fn render_layout_for_page(
         csrf_token => csrf_token,
         edit_url => edit_url,
         site_admin_url => site_admin_url,
+        left_pane_width => layout_cfg.left_pane_width.as_str(),
+        right_pane_width => layout_cfg.right_pane_width.as_str(),
+        pane_mode_class => pane_mode_class,
         has_code => has_code,
         has_math => has_math,
         css_version => css_version,
@@ -419,7 +424,7 @@ fn render_page_links(pages: &[PageSummary]) -> String {
     let mut html = String::from("<div class=\"recent\">\n");
     for page in pages {
         html.push_str(&format!(
-            "<a href=\"{}\">{}</a><br>\n",
+            "<div class=\"recent-item\"><a href=\"{}\">{}</a></div>\n",
             escape_html(&page.url),
             escape_html(&page.title)
         ));

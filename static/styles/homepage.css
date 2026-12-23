@@ -82,11 +82,12 @@ div.cwrap {
 }
 
 div.cleft {
-	width: 11.5em;
+	width: var(--cleft-width, 11.5em);
 	flex-shrink: 0;
 	font-size: 0.9em;
 	padding-right: 0.8em;
 	border-right: 1px solid #cce;
+	box-sizing: border-box;
 }
 
 div.ccenter {
@@ -96,11 +97,50 @@ div.ccenter {
 }
 
 div.cright {
-	width: 14.5em;
+	width: var(--cright-width, 14.5em);
 	flex-shrink: 0;
 	font-size: 0.9em;
 	padding-left: 0.8em;
 	border-left: 1px solid #cce;
+	box-sizing: border-box;
+}
+
+/* ペイン内タイトルの 1 行制御（省略 / ペイン自動拡張） */
+div.cwrap.pane-titles-ellipsis div.recent-item a {
+	display: block;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+div.cwrap.pane-titles-ellipsis div.cleft ul li,
+div.cwrap.pane-titles-ellipsis div.cright ul li {
+	white-space: nowrap;
+}
+div.cwrap.pane-titles-ellipsis div.cleft ul li a,
+div.cwrap.pane-titles-ellipsis div.cright ul li a {
+	display: inline-block;
+	max-width: 100%;
+	vertical-align: bottom;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+div.cwrap.pane-titles-expand div.cleft {
+	width: auto;
+	min-width: var(--cleft-width, 11.5em);
+	max-width: 42vw;
+}
+div.cwrap.pane-titles-expand div.cright {
+	width: auto;
+	min-width: var(--cright-width, 14.5em);
+	max-width: 42vw;
+}
+div.cwrap.pane-titles-expand div.recent-item,
+div.cwrap.pane-titles-expand div.recent-item a,
+div.cwrap.pane-titles-expand div.cleft ul li,
+div.cwrap.pane-titles-expand div.cright ul li {
+	white-space: nowrap;
 }
 
 /* 左右ペイン */
@@ -585,20 +625,32 @@ div.credit {
 		width: 100%;
 		padding: 0;
 	}
-	div.cleft {
+	div.cleft,
+	div.cwrap.pane-titles-expand div.cleft {
 		order: 2;
 		width: 100%;
+		min-width: 0;
+		max-width: 100%;
 		padding-right: 0;
 		border-right: none;
 		border-top: 1px solid #cce;
 		margin-top: 1em;
 	}
-	div.cright {
+	div.cright,
+	div.cwrap.pane-titles-expand div.cright {
 		order: 3;
 		width: 100%;
+		min-width: 0;
+		max-width: 100%;
 		padding-left: 0;
 		border-left: none;
 		border-top: 1px solid #cce;
 		margin-top: 0.6em;
+	}
+	div.cwrap.pane-titles-expand div.recent-item,
+	div.cwrap.pane-titles-expand div.recent-item a,
+	div.cwrap.pane-titles-expand div.cleft ul li,
+	div.cwrap.pane-titles-expand div.cright ul li {
+		white-space: normal;
 	}
 }

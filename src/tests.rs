@@ -23,10 +23,10 @@ use crate::{
     content::{PageSummary, is_valid_diary_date, normalize_slug, normalize_writable_slug},
     counter::{CounterState, base64_encode, render_counter_svg},
     render::{WidgetContext, app_version_label, render_markdown, render_markdown_with_widgets},
-    site::{SiteConfigState, normalize_dir_key},
+    site::{SiteConfigState, SiteLayoutState, normalize_dir_key, sanitize_css_length},
     twitter::{
         TwitterConfigState, TwitterInboxState, TwitterRuntimeEnv, find_due_unsummarized_days,
-        process_due_twitter_days, twitter_day_for_timestamp,
+        parse_generated_diary, process_due_twitter_days, twitter_day_for_timestamp,
     },
     upload::{resolve_unique_upload_filename, sanitize_upload_filename},
 };
@@ -75,6 +75,7 @@ fn setup_test_app_with_twitter(
         "Standard",
         "Test site",
     );
+    let site_layout = SiteLayoutState::load(root.join("data/layout_config.json"));
     let twitter_env = TwitterRuntimeEnv {
         api_token: api_token.map(ToString::to_string),
         openkodo_api_key: openkodo_api_key.map(ToString::to_string),
@@ -96,6 +97,7 @@ fn setup_test_app_with_twitter(
         auth,
         counter,
         site_config,
+        site_layout,
         twitter_env,
         twitter_config,
         twitter_inbox,
@@ -1668,7 +1670,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
                 axum::Json(serde_json::json!({
                     "choices": [{
                         "message": {
-                            "content": "## 見出しは消える\n（こっそりメモを広げながら）お兄ちゃん、今日は Rust の Twitter 日記機能を仕上げてテストまで通してたみたいだね。\n\n昨日の作業から続いてて、ゆいもちゃんと見てるんだからね！"
+                            "content": "TITLE: 「バケツプリンとTwitter日記」\n\n## 見出しは消える\n（こっそりメモを広げながら）お兄ちゃん、今日は Rust の Twitter 日記機能を仕上げてテストまで通してたみたいだね。\n\n昨日の作業から続いてて、ゆいもちゃんと見てるんだからね！"
                         }
                     }]
                 }))
@@ -1868,7 +1870,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     assert_eq!(processed, 1);
 
     let generated_md = fs::read_to_string(content_dir.join("twitter/2026-12-23.md")).unwrap();
-    assert!(generated_md.contains("# 2026-12-23 の Twitter 日記"));
+    assert!(generated_md.contains("# 2026-12-23「バケツプリンとTwitter日記」"));
     assert!(generated_md.contains("<!-- tags: twitter-diary, alice_dev, Bob_sub -->"));
     assert!(generated_md.contains("## ゆいの日記"));
     assert!(generated_md.contains("お兄ちゃん、今日は Rust の Twitter 日記機能を仕上げてテストまで通してたみたいだね。"));
@@ -1883,6 +1885,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
         let sys_prompt = reqs[0]["messages"][0]["content"].as_str().unwrap();
         let user_prompt = reqs[0]["messages"][1]["content"].as_str().unwrap();
         assert!(sys_prompt.contains("結衣（ゆい）"));
+        assert!(sys_prompt.contains("TITLE: "));
         assert!(sys_prompt.contains("500〜1,000文字"));
         assert!(user_prompt.contains("一昨日の夜、お兄ちゃんは仕様を悩んでた。"));
         assert!(user_prompt.contains("Docker移行日記"));
@@ -1892,7 +1895,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     // 7. 公開ルート検証: /twitter/ には出て、/pagelist.html や /diary/ には混ざらず、/search ではヒットする
     let (status, tw_index) = send_get(&app, "/twitter/", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(tw_index.contains("2026-12-23 の Twitter 日記"));
+    assert!(tw_index.contains("2026-12-23「バケツプリンとTwitter日記」"));
     assert!(tw_index.contains("翌朝6時半なので 2026-12-23 分に含まれる"));
     assert!(!tw_index.contains("<script>evil()</script>"));
 
@@ -1907,7 +1910,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
 
     let (status, diary_html) = send_get(&app, "/diary/", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(!diary_html.contains("2026-12-23 の Twitter 日記"));
+    assert!(!diary_html.contains("2026-12-23「バケツプリンとTwitter日記」"));
 
     let (status, search_html) = send_get(
         &app,
@@ -1916,7 +1919,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(search_html.contains("2026-12-23 の Twitter 日記"));
+    assert!(search_html.contains("2026-12-23「バケツプリンとTwitter日記」"));
     assert!(search_html.contains("/twitter/2026-12-23.html"));
 
     // 8. 手動再生成フォーム POST /_admin/twitter/generate も 303 リダイレクトで動く
@@ -1932,4 +1935,121 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
         headers.get(header::LOCATION).unwrap(),
         "/_admin/twitter?generated=2026-12-23"
     );
+}
+
+#[test]
+fn twitter_diary_title_parser_and_fallback_work() {
+    let tweets = vec![crate::twitter::TweetItem {
+        id: "1".to_string(),
+        handle: "alice".to_string(),
+        text: "今日はバケツプリンを作った！".to_string(),
+        created_at: "2026-12-23T12:00:00+09:00".to_string(),
+        url: "https://x.com/alice/status/1".to_string(),
+        is_reply: false,
+        is_retweet: false,
+        is_quote: false,
+        quoted_author: None,
+        quoted_text: None,
+        quoted_url: None,
+        source_browser: None,
+        ingested_at: "2026-12-23T12:01:00+09:00".to_string(),
+    }];
+
+    // 全角コロン・カギ括弧・危険文字が含まれても綺麗にサニタイズされる
+    let parsed = parse_generated_diary(
+        "TITLE：『プリンと深夜作業<script>{{recent}}』\n---\n本文1行目。\n\n本文2行目。",
+        &tweets,
+    )
+    .unwrap();
+    assert_eq!(parsed.title, "プリンと深夜作業scriptrecent");
+    assert_eq!(parsed.body, "本文1行目。\n\n本文2行目。");
+
+    // TITLE 行が無くてもツイートから安全なフォールバックタイトルを付ける
+    let fallback = parse_generated_diary("本文だけの出力になった場合。", &tweets).unwrap();
+    assert!(fallback.title.contains("今日はバケツプリン"));
+    assert_eq!(fallback.body, "本文だけの出力になった場合。");
+}
+
+#[tokio::test]
+async fn pane_layout_config_and_admin_settings_work() {
+    // 1. CSS 長さサニタイザのテスト
+    assert_eq!(sanitize_css_length("240"), Some("240px".to_string()));
+    assert_eq!(sanitize_css_length(" 16.5rem "), Some("16.5rem".to_string()));
+    assert_eq!(sanitize_css_length("10em"), Some("10em".to_string()));
+    assert!(sanitize_css_length("50px").is_none());
+    assert!(sanitize_css_length("9999px").is_none());
+    assert!(sanitize_css_length("10em; color:red").is_none());
+
+    // 2. HTTP ルート経由でのペイン設定テスト
+    let (app, _guard, _) = setup_test_app(true);
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    // 初期状態は wrap & デフォルト幅
+    let (status, top_initial) = send_get(&app, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(top_initial.contains("cwrap pane-titles-wrap"));
+    assert!(top_initial.contains("--cleft-width: 11.5em; --cright-width: 14.5em;"));
+
+    let (status, admin_site) = send_get(&app, "/_admin/site", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(admin_site.contains("ペイン幅・タイトル表示設定"));
+
+    // 不正な幅指定は 400 (フォームエラー表示) で保存されない
+    let (status, _, bad_resp) = send_form_post(
+        &app,
+        "/_admin/site/layout",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("left_pane_width", "9999px"),
+            ("right_pane_width", "16em"),
+            ("wrap_pane_titles", "0"),
+            ("nowrap_behavior", "ellipsis"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(bad_resp.contains("100〜600px"));
+
+    // 1行 + 省略 (`ellipsis`) + 幅指定 (`220`, `18rem`) を保存
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/site/layout",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("left_pane_width", "220"),
+            ("right_pane_width", "18rem"),
+            ("wrap_pane_titles", "0"),
+            ("nowrap_behavior", "ellipsis"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let (status, top_ellipsis) = send_get(&app, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(top_ellipsis.contains("cwrap pane-titles-ellipsis"));
+    assert!(top_ellipsis.contains("--cleft-width: 220px; --cright-width: 18rem;"));
+
+    // 1行 + ペイン幅自動拡張 (`expand`) へ切り替え
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/site/layout",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("left_pane_width", "13em"),
+            ("right_pane_width", "15em"),
+            ("wrap_pane_titles", "0"),
+            ("nowrap_behavior", "expand"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let (status, top_expand) = send_get(&app, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(top_expand.contains("cwrap pane-titles-expand"));
+    assert!(top_expand.contains("--cleft-width: 13em; --cright-width: 15em;"));
 }

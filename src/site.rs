@@ -26,6 +26,151 @@ use crate::{
     render::{LayoutPage, escape_html, render_layout, render_message_page},
 };
 
+pub const DEFAULT_LEFT_PANE_WIDTH: &str = "11.5em";
+pub const DEFAULT_RIGHT_PANE_WIDTH: &str = "14.5em";
+
+/// 左右ペイン内タイトルの折り返し無効時の振る舞い。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NowrapBehavior {
+    #[default]
+    Ellipsis,
+    Expand,
+}
+
+/// サイト全体のペイン幅・タイトル表示設定 (`data/layout_config.json`)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiteLayoutConfig {
+    pub left_pane_width: String,
+    pub right_pane_width: String,
+    pub wrap_pane_titles: bool,
+    pub nowrap_behavior: NowrapBehavior,
+}
+
+impl Default for SiteLayoutConfig {
+    fn default() -> Self {
+        Self {
+            left_pane_width: DEFAULT_LEFT_PANE_WIDTH.to_string(),
+            right_pane_width: DEFAULT_RIGHT_PANE_WIDTH.to_string(),
+            wrap_pane_titles: true,
+            nowrap_behavior: NowrapBehavior::Ellipsis,
+        }
+    }
+}
+
+impl SiteLayoutConfig {
+    /// CSS クラス名を返す (`pane-titles-wrap` / `pane-titles-ellipsis` / `pane-titles-expand`)。
+    pub fn pane_mode_class(&self) -> &'static str {
+        if self.wrap_pane_titles {
+            "pane-titles-wrap"
+        } else {
+            match self.nowrap_behavior {
+                NowrapBehavior::Ellipsis => "pane-titles-ellipsis",
+                NowrapBehavior::Expand => "pane-titles-expand",
+            }
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.left_pane_width = sanitize_css_length(&self.left_pane_width)
+            .unwrap_or_else(|| DEFAULT_LEFT_PANE_WIDTH.to_string());
+        self.right_pane_width = sanitize_css_length(&self.right_pane_width)
+            .unwrap_or_else(|| DEFAULT_RIGHT_PANE_WIDTH.to_string());
+    }
+}
+
+/// ペイン幅入力を安全な CSS 長さ (`px` / `em` / `rem`) へ正規化する（CSS インジェクション防止）。
+///
+/// - 単位省略時は `px` として扱う（例: `"220"` -> `Some("220px")`）。
+/// - `px` は `100..=600`、`em` / `rem` は `6..=40` の範囲のみ許可。
+pub fn sanitize_css_length(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 20 {
+        return None;
+    }
+
+    let (num_str, unit) = if let Some(s) = trimmed.strip_suffix("rem") {
+        (s.trim(), "rem")
+    } else if let Some(s) = trimmed.strip_suffix("em") {
+        (s.trim(), "em")
+    } else if let Some(s) = trimmed.strip_suffix("px") {
+        (s.trim(), "px")
+    } else {
+        (trimmed.as_str(), "px")
+    };
+
+    if num_str.is_empty()
+        || !num_str
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.')
+        || num_str.matches('.').count() > 1
+    {
+        return None;
+    }
+
+    let val: f64 = num_str.parse().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+
+    let in_range = match unit {
+        "px" => (100.0..=600.0).contains(&val),
+        "em" | "rem" => (6.0..=40.0).contains(&val),
+        _ => false,
+    };
+    if !in_range {
+        return None;
+    }
+
+    // 末尾不要ゼロを落としてスッキリ表記にする
+    let formatted_num = if (val.fract()).abs() < 1e-6 {
+        format!("{}", val.round() as u64)
+    } else {
+        format!("{:.2}", val)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    };
+    Some(format!("{formatted_num}{unit}"))
+}
+
+pub struct SiteLayoutState {
+    file_path: PathBuf,
+    inner: Mutex<SiteLayoutConfig>,
+}
+
+impl SiteLayoutState {
+    pub fn load(file_path: PathBuf) -> Self {
+        let mut cfg = fs::read_to_string(&file_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<SiteLayoutConfig>(&s).ok())
+            .unwrap_or_default();
+        cfg.sanitize();
+        Self {
+            file_path,
+            inner: Mutex::new(cfg),
+        }
+    }
+
+    pub fn get(&self) -> SiteLayoutConfig {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn save(&self, mut next: SiteLayoutConfig) -> std::io::Result<()> {
+        next.sanitize();
+        let json = serde_json::to_vec_pretty(&next)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        write_atomic(&self.file_path, &json)?;
+        *guard = next;
+        Ok(())
+    }
+}
+
 /// 1 ディレクトリ分の表示設定。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteMeta {
@@ -197,6 +342,15 @@ pub struct SiteDeleteForm {
     dir: String,
 }
 
+#[derive(Deserialize)]
+pub struct SiteLayoutForm {
+    csrf_token: String,
+    left_pane_width: String,
+    right_pane_width: String,
+    wrap_pane_titles: String,
+    nowrap_behavior: String,
+}
+
 /// `GET /_admin/site` — ディレクトリ別の `site_title` / `site_comment` 設定画面。
 pub async fn show_site_admin(
     State(state): State<Arc<AppState>>,
@@ -332,6 +486,87 @@ pub async fn post_delete_site(
     Redirect::to("/_admin/site?saved=1").into_response()
 }
 
+/// `POST /_admin/site/layout` — 全ページ共通の左右ペイン幅・タイトル折り返し設定を保存する。
+pub async fn post_save_layout(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Form(form): Form<SiteLayoutForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::FORBIDDEN,
+            "CSRF エラー",
+            "不正なリクエスト（CSRF トークン不一致）です。",
+        );
+    }
+
+    let left_raw = form.left_pane_width.trim();
+    let left_width = if left_raw.is_empty() {
+        DEFAULT_LEFT_PANE_WIDTH.to_string()
+    } else if let Some(valid) = sanitize_css_length(left_raw) {
+        valid
+    } else {
+        return render_site_admin_page(
+            &state,
+            &session,
+            "",
+            None,
+            None,
+            false,
+            Some("左ペイン幅は 6〜40em / rem または 100〜600px の形式で指定してください。"),
+        );
+    };
+
+    let right_raw = form.right_pane_width.trim();
+    let right_width = if right_raw.is_empty() {
+        DEFAULT_RIGHT_PANE_WIDTH.to_string()
+    } else if let Some(valid) = sanitize_css_length(right_raw) {
+        valid
+    } else {
+        return render_site_admin_page(
+            &state,
+            &session,
+            "",
+            None,
+            None,
+            false,
+            Some("右ペイン幅は 6〜40em / rem または 100〜600px の形式で指定してください。"),
+        );
+    };
+
+    let wrap_pane_titles = form.wrap_pane_titles.trim() != "0";
+    let nowrap_behavior = match form.nowrap_behavior.trim() {
+        "expand" => NowrapBehavior::Expand,
+        _ => NowrapBehavior::Ellipsis,
+    };
+
+    let cfg = SiteLayoutConfig {
+        left_pane_width: left_width,
+        right_pane_width: right_width,
+        wrap_pane_titles,
+        nowrap_behavior,
+    };
+    if let Err(err) = state.site_layout.save(cfg) {
+        return render_site_admin_page(
+            &state,
+            &session,
+            "",
+            None,
+            None,
+            false,
+            Some(&format!("ペイン設定の保存に失敗しました: {err}")),
+        );
+    }
+
+    Redirect::to("/_admin/site?saved=1").into_response()
+}
+
 fn render_site_admin_page(
     state: &AppState,
     session: &crate::auth::AdminSession,
@@ -397,6 +632,43 @@ fn render_site_admin_page(
             escape_html(dir_key)
         ));
     }
+
+    // 全ページ共通の左右ペイン幅・タイトル折り返し設定フォーム
+    let layout = state.site_layout.get();
+    let wrap_yes_checked = if layout.wrap_pane_titles { " checked" } else { "" };
+    let wrap_no_checked = if !layout.wrap_pane_titles { " checked" } else { "" };
+    let ellipsis_checked = if layout.nowrap_behavior == NowrapBehavior::Ellipsis {
+        " checked"
+    } else {
+        ""
+    };
+    let expand_checked = if layout.nowrap_behavior == NowrapBehavior::Expand {
+        " checked"
+    } else {
+        ""
+    };
+
+    html.push_str(&format!(
+        "<h3>ペイン幅・タイトル表示設定（全ページ共通）</h3>\n\
+         <form class='cms-form' method='post' action='/_admin/site/layout'>\n\
+         <input type='hidden' name='csrf_token' value='{}'>\n\
+         <p><label for='left-pane-width'>左ペイン基本幅:</label>\n\
+         <input id='left-pane-width' name='left_pane_width' type='text' size='12' value='{}' placeholder='11.5em'> \
+         <label for='right-pane-width'>右ペイン基本幅:</label>\n\
+         <input id='right-pane-width' name='right_pane_width' type='text' size='12' value='{}' placeholder='14.5em'><br>\n\
+         <small>単位は <code>em</code> / <code>rem</code> (6〜40) または <code>px</code> (100〜600)、空欄なら既定値 (<code>11.5em</code> / <code>14.5em</code>)。</small></p>\n\
+         <p><label>左右ペイン内タイトルの改行:</label><br>\n\
+         <label class='check-label'><input type='radio' name='wrap_pane_titles' value='1'{wrap_yes_checked}> 改行して折り返す（標準）</label><br>\n\
+         <label class='check-label'><input type='radio' name='wrap_pane_titles' value='0'{wrap_no_checked}> 改行せず 1 行に収める</label></p>\n\
+         <p><label>改行しない場合の動き:</label><br>\n\
+         <label class='check-label'><input type='radio' name='nowrap_behavior' value='ellipsis'{ellipsis_checked}> 途中で <code>...</code> に省略する</label><br>\n\
+         <label class='check-label'><input type='radio' name='nowrap_behavior' value='expand'{expand_checked}> ペイン幅をタイトルに合わせて伸ばす</label></p>\n\
+         <p><input type='submit' value='ペイン設定を保存する'></p>\n\
+         </form>\n",
+        escape_html(&session.csrf_token),
+        escape_html(&layout.left_pane_width),
+        escape_html(&layout.right_pane_width),
+    ));
 
     // 既存ディレクトリと設定済み一覧を切り替えやすく並べる。
     let known_dirs = collect_content_dirs(&state.content_dir);
