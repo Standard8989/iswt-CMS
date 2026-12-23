@@ -47,7 +47,7 @@ use crate::{
     auth::AuthState,
     counter::CounterState,
     site::{SiteConfigState, SiteLayoutState},
-    twitter::{TwitterConfigState, TwitterInboxState, TwitterRuntimeEnv},
+    twitter::{TwitterConfigState, TwitterInboxState, TwitterJobQueue, TwitterRuntimeEnv},
 };
 
 /// アプリケーション全体で共有する設定・状態。
@@ -64,6 +64,7 @@ pub struct AppState {
     pub twitter_env: TwitterRuntimeEnv,
     pub twitter_config: TwitterConfigState,
     pub twitter_inbox: TwitterInboxState,
+    pub twitter_jobs: TwitterJobQueue,
 }
 
 #[tokio::main]
@@ -125,6 +126,7 @@ async fn main() {
     let twitter_env = TwitterRuntimeEnv::load_from_env();
     let twitter_config = TwitterConfigState::load(PathBuf::from("data/twitter_config.json"), &twitter_env);
     let twitter_inbox = TwitterInboxState::load(PathBuf::from("data/twitter_inbox.json"));
+    let twitter_jobs = TwitterJobQueue::new(twitter_env.openkodo_max_concurrency);
 
     let state = Arc::new(AppState {
         author: "standard".to_string(),
@@ -139,6 +141,7 @@ async fn main() {
         twitter_env,
         twitter_config,
         twitter_inbox,
+        twitter_jobs,
     });
 
     // バックグラウンドで JST 区切り時刻後の未要約ツイートを自動まとめ生成する

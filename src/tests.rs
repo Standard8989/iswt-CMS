@@ -25,8 +25,9 @@ use crate::{
     render::{WidgetContext, app_version_label, render_markdown, render_markdown_with_widgets},
     site::{SiteConfigState, SiteLayoutState, normalize_dir_key, sanitize_css_length},
     twitter::{
-        TwitterConfigState, TwitterInboxState, TwitterRuntimeEnv, find_due_unsummarized_days,
-        parse_generated_diary, process_due_twitter_days, twitter_day_for_timestamp,
+        TwitterConfigState, TwitterInboxState, TwitterJobQueue, TwitterRuntimeEnv,
+        find_due_unsummarized_days, parse_generated_diary, process_due_twitter_days,
+        twitter_day_for_timestamp,
     },
     upload::{resolve_unique_upload_filename, sanitize_upload_filename},
 };
@@ -84,9 +85,11 @@ fn setup_test_app_with_twitter(
             .to_string(),
         default_openkodo_model: "deepseek-v4.1-flash-1214".to_string(),
         default_handles: Vec::new(),
+        openkodo_max_concurrency: 3,
     };
     let twitter_config = TwitterConfigState::load(root.join("data/twitter_config.json"), &twitter_env);
     let twitter_inbox = TwitterInboxState::load(root.join("data/twitter_inbox.json"));
+    let twitter_jobs = TwitterJobQueue::new(twitter_env.openkodo_max_concurrency);
 
     let state = Arc::new(AppState {
         author: "standard".to_string(),
@@ -101,6 +104,7 @@ fn setup_test_app_with_twitter(
         twitter_env,
         twitter_config,
         twitter_inbox,
+        twitter_jobs,
     });
 
     ((build_app(Arc::clone(&state)), dir, content_dir), state)
@@ -1873,6 +1877,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     assert!(generated_md.contains("# 2026-12-23「バケツプリンとTwitter日記」"));
     assert!(generated_md.contains("<!-- tags: twitter-diary, alice_dev, Bob_sub -->"));
     assert!(generated_md.contains("## ゆいの日記"));
+    assert!(generated_md.contains("<details>\n<summary>元のツイートログを見る（2 件）</summary>"));
     assert!(generated_md.contains("お兄ちゃん、今日は Rust の Twitter 日記機能を仕上げてテストまで通してたみたいだね。"));
     assert!(!generated_md.contains("javascript:alert(1)"));
     assert!(!generated_md.contains("pbs.twimg.com"));
@@ -1902,6 +1907,8 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     let (status, tw_detail) = send_get(&app, "/twitter/2026-12-23.html", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(tw_detail.contains("ゆいの日記"));
+    assert!(tw_detail.contains("<details>"));
+    assert!(tw_detail.contains("<summary>元のツイートログを見る（2 件）</summary>"));
     assert!(!tw_detail.contains("他人のツイートは絶対に弾く"));
 
     let (status, pagelist_html) = send_get(&app, "/pagelist.html", None).await;
@@ -1922,7 +1929,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     assert!(search_html.contains("2026-12-23「バケツプリンとTwitter日記」"));
     assert!(search_html.contains("/twitter/2026-12-23.html"));
 
-    // 8. 手動再生成フォーム POST /_admin/twitter/generate も 303 リダイレクトで動く
+    // 8. 手動再生成フォーム POST /_admin/twitter/generate は即キュー投入して 303 リダイレクトする
     let (status, headers, _) = send_form_post(
         &app,
         "/_admin/twitter/generate",
@@ -1933,7 +1940,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(
         headers.get(header::LOCATION).unwrap(),
-        "/_admin/twitter?generated=2026-12-23"
+        "/_admin/twitter?queued=2026-12-23"
     );
 }
 
@@ -2052,4 +2059,141 @@ async fn pane_layout_config_and_admin_settings_work() {
     assert_eq!(status, StatusCode::OK);
     assert!(top_expand.contains("cwrap pane-titles-expand"));
     assert!(top_expand.contains("--cleft-width: 13em; --cright-width: 15em;"));
+}
+
+#[tokio::test]
+async fn twitter_generate_queue_respects_concurrency_limit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let current_in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let total_calls = Arc::new(AtomicUsize::new(0));
+
+    let cur_clone = Arc::clone(&current_in_flight);
+    let max_clone = Arc::clone(&max_in_flight);
+    let tot_clone = Arc::clone(&total_calls);
+
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let cur = Arc::clone(&cur_clone);
+            let max = Arc::clone(&max_clone);
+            let tot = Arc::clone(&tot_clone);
+            async move {
+                let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                max.fetch_max(active, Ordering::SeqCst);
+                tot.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                cur.fetch_sub(1, Ordering::SeqCst);
+                axum::Json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "content": "TITLE: 並列制限テストの日記\n\nバックグラウンドキューから安全に生成されたテスト日記だよ。"
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    let mock_base = format!("http://{mock_addr}/v1");
+
+    let ((app, _guard, content_dir), state) = setup_test_app_with_twitter(
+        true,
+        Some("queue-token"),
+        Some(&mock_base),
+        Some("queue-openkodo-key"),
+    );
+
+    // 10 日分のツイートを登録
+    let mut items = Vec::new();
+    for day_num in 1..=10 {
+        items.push(crate::twitter::TweetItem {
+            id: format!("900{day_num}"),
+            handle: "alice".to_string(),
+            text: format!("12月{day_num}日のツイートテスト"),
+            created_at: format!("2026-12-{day_num:02}T12:00:00+09:00"),
+            url: format!("https://x.com/alice/status/900{day_num}"),
+            is_reply: false,
+            is_retweet: false,
+            is_quote: false,
+            quoted_author: None,
+            quoted_text: None,
+            quoted_url: None,
+            source_browser: Some("edge".to_string()),
+            ingested_at: "2026-12-15T00:00:00+09:00".to_string(),
+        });
+    }
+    state.twitter_inbox.ingest_items(items).unwrap();
+
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    // 10 日分を間髪入れず 10 連続 POST + 同一日の重複連打も混ぜる
+    for day_num in 1..=10 {
+        let day = format!("2026-12-{day_num:02}");
+        let (status, headers, _) = send_form_post(
+            &app,
+            "/_admin/twitter/generate",
+            Some(&cookie),
+            &[("csrf_token", &csrf), ("day", &day)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            headers.get(header::LOCATION).unwrap(),
+            &format!("/_admin/twitter?queued={day}")
+        );
+    }
+
+    // 既に処理中・待機中の同日をすぐ連打しても重複投入されず already リダイレクトになる
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/twitter/generate",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("day", "2026-12-10")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let loc = headers.get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(
+        loc == "/_admin/twitter?already=2026-12-10" || loc == "/_admin/twitter?queued=2026-12-10"
+    );
+
+    // 実行中の管理画面には自動リフレッシュスクリプトと進行中表示が出る
+    let (status, admin_running) = send_get(&app, "/_admin/twitter", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    if !state.twitter_jobs.snapshot_active().is_empty() {
+        assert!(admin_running.contains("window.location.replace(\"/_admin/twitter\")"));
+    }
+
+    // バックグラウンドキューの全 10 件が終わるまで待機
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if state.twitter_jobs.snapshot_active().is_empty()
+            && total_calls.load(Ordering::SeqCst) >= 10
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for queued twitter diary jobs"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(total_calls.load(Ordering::SeqCst), 10);
+    assert!(max_in_flight.load(Ordering::SeqCst) <= 3);
+    assert!(max_in_flight.load(Ordering::SeqCst) >= 1);
+
+    for day_num in 1..=10 {
+        let md_path = content_dir.join(format!("twitter/2026-12-{day_num:02}.md"));
+        assert!(md_path.is_file(), "missing {}", md_path.display());
+        let text = fs::read_to_string(&md_path).unwrap();
+        assert!(text.contains("<details>"));
+    }
 }

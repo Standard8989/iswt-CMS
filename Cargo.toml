@@ -29,7 +29,7 @@ serde_json = "1"
 # アトミックなファイル書き込み（一時ファイル作成→rename）およびテスト用一時ディレクトリ
 tempfile = "3"
 # Rust 標準には無い非同期ランタイム（#[tokio::main]・非同期 TCP 待ち受け・タイマー等を有効化）
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 # 署名付き・HttpOnly・Secure な Cookie 管理ミドルウェア
 tower-cookies = { version = "0.11", features = ["signed"] }
 # Tower 規格の HTTP ミドルウェア/サービス集（fs 機能で静的ファイル配信 ServeDir を利用）

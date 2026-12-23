@@ -39,6 +39,8 @@ use crate::{
 pub const DEFAULT_OPENKODO_BASE_URL: &str = "https://api.openkodo.dev/v1";
 pub const DEFAULT_OPENKODO_MODEL: &str = "deepseek-v4.1-flash-1214";
 pub const DEFAULT_CUTOFF_HOUR: u8 = 7;
+pub const DEFAULT_OPENKODO_CONCURRENCY: usize = 3;
+pub const MAX_OPENKODO_CONCURRENCY: usize = 5;
 
 const RETRY_COOLDOWN_SECS: i64 = 1800;
 const SCHEDULER_POLL_SECS: u64 = 300;
@@ -99,6 +101,7 @@ pub struct TwitterRuntimeEnv {
     pub openkodo_base_url: String,
     pub default_openkodo_model: String,
     pub default_handles: Vec<String>,
+    pub openkodo_max_concurrency: usize,
 }
 
 impl TwitterRuntimeEnv {
@@ -130,13 +133,105 @@ impl TwitterRuntimeEnv {
             .map(|v| parse_handles_input(&v))
             .unwrap_or_default();
 
+        // OpenKodo 側のプラン上限（5 並列）を超えないよう 1..=5 の範囲に必ず制限する。
+        let openkodo_max_concurrency = std::env::var("OPENKODO_MAX_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, MAX_OPENKODO_CONCURRENCY))
+            .unwrap_or(DEFAULT_OPENKODO_CONCURRENCY);
+
         Self {
             api_token,
             openkodo_api_key,
             openkodo_base_url,
             default_openkodo_model,
             default_handles,
+            openkodo_max_concurrency,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwitterJobState {
+    Queued,
+    Running,
+}
+
+/// OpenKodo 呼び出しの同時実行数を上限内（既定 3・最大 5）に抑えつつ、
+/// 管理画面から連続で押されてもブラウザをフリーズさせず非同期処理するキュー。
+pub struct TwitterJobQueue {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    max_concurrency: usize,
+    client: reqwest::Client,
+    active: std::sync::Mutex<BTreeMap<String, TwitterJobState>>,
+}
+
+impl TwitterJobQueue {
+    pub fn new(max_concurrency: usize) -> Self {
+        let clamped = max_concurrency.clamp(1, MAX_OPENKODO_CONCURRENCY);
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(clamped)),
+            max_concurrency: clamped,
+            client: reqwest::Client::new(),
+            active: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    pub fn snapshot_active(&self) -> BTreeMap<String, TwitterJobState> {
+        self.active
+            .lock()
+            .expect("twitter_jobs active mutex poisoned")
+            .clone()
+    }
+
+    fn try_claim(&self, day: &str, initial_state: TwitterJobState) -> bool {
+        let mut guard = self
+            .active
+            .lock()
+            .expect("twitter_jobs active mutex poisoned");
+        if guard.contains_key(day) {
+            return false;
+        }
+        guard.insert(day.to_string(), initial_state);
+        true
+    }
+
+    fn set_state(&self, day: &str, next_state: TwitterJobState) {
+        let mut guard = self
+            .active
+            .lock()
+            .expect("twitter_jobs active mutex poisoned");
+        if guard.contains_key(day) {
+            guard.insert(day.to_string(), next_state);
+        }
+    }
+
+    fn release(&self, day: &str) {
+        let mut guard = self
+            .active
+            .lock()
+            .expect("twitter_jobs active mutex poisoned");
+        guard.remove(day);
+    }
+}
+
+/// Drop 時（パニックや早期リターン時を含む）に必ず `active` から対象日を取り除く RAII ガード。
+struct JobActiveGuard {
+    state: Arc<AppState>,
+    day: String,
+}
+
+impl Drop for JobActiveGuard {
+    fn drop(&mut self) {
+        self.state.twitter_jobs.release(&self.day);
     }
 }
 
@@ -1205,11 +1300,14 @@ pub fn format_twitter_diary_markdown(
          > 集計期間: {}（対象: {} 件）\n\n\
          ## ゆいの日記\n\n\
          {}\n\n\
-         ## ツイートログ\n\n",
+         ## ツイートログ\n\n\
+         <details>\n\
+         <summary>元のツイートログを見る（{} 件）</summary>\n\n",
         tags.join(", "),
         day_window_label(day, cutoff_hour),
         tweets.len(),
         sanitize_summary_text(&generated.body),
+        tweets.len(),
     );
 
     for item in tweets {
@@ -1275,11 +1373,26 @@ pub fn format_twitter_diary_markdown(
         md.push('\n');
     }
 
+    md.push_str("</details>\n");
     md
 }
 
-/// 指定された Twitter 日 (`YYYY-MM-DD`) を OpenKodo で要約し、`content/twitter/{day}.md` へ書き出す。
+/// 指定された Twitter 日 (`YYYY-MM-DD`) を OpenKodo 並列制限 (`Semaphore`) 付きで要約・保存する。
 pub async fn summarize_and_write_day(
+    state: &AppState,
+    client: &reqwest::Client,
+    day_str: &str,
+) -> Result<SummarizedDayInfo, String> {
+    let _permit = state
+        .twitter_jobs
+        .semaphore
+        .acquire()
+        .await
+        .map_err(|_| "ジョブキューが終了しました。".to_string())?;
+    summarize_and_write_day_with_permit(state, client, day_str).await
+}
+
+async fn summarize_and_write_day_with_permit(
     state: &AppState,
     client: &reqwest::Client,
     day_str: &str,
@@ -1336,6 +1449,47 @@ pub async fn summarize_and_write_day(
     Ok(info)
 }
 
+/// 指定日の Twitter 日記生成をバックグラウンドキューへ投入する（重複投入時は `Ok(false)`）。
+pub fn enqueue_twitter_day(state: Arc<AppState>, day_str: &str) -> Result<bool, String> {
+    if !is_valid_diary_date(day_str) {
+        return Err("日付は YYYY-MM-DD 形式で指定してください。".to_string());
+    }
+    if state.twitter_env.openkodo_api_key.is_none() {
+        return Err("OPENKODO_API_KEY が未設定のため要約を実行できません。".to_string());
+    }
+
+    let cfg = state.twitter_config.get();
+    let inbox = state.twitter_inbox.snapshot();
+    let grouped = group_tweets_by_day(&inbox.tweets, cfg.cutoff_hour);
+    if grouped.get(day_str).is_none_or(Vec::is_empty) {
+        return Err(format!("{day_str} のツイートが 0 件のためスキップしました。"));
+    }
+
+    if !state.twitter_jobs.try_claim(day_str, TwitterJobState::Queued) {
+        return Ok(false);
+    }
+
+    let day = day_str.to_string();
+    tokio::spawn(async move {
+        let _guard = JobActiveGuard {
+            state: Arc::clone(&state),
+            day: day.clone(),
+        };
+        let Ok(_permit) = state.twitter_jobs.semaphore.acquire().await else {
+            return;
+        };
+        state.twitter_jobs.set_state(&day, TwitterJobState::Running);
+        if let Err(err) =
+            summarize_and_write_day_with_permit(&state, state.twitter_jobs.client(), &day).await
+        {
+            eprintln!("[twitter-diary] manual/queued summarize failed for {day}: {err}");
+            state.twitter_inbox.record_error(format!("{day}: {err}"));
+        }
+    });
+
+    Ok(true)
+}
+
 /// 締切を過ぎた未要約日を検出し、存在する分を順に OpenKodo 要約する（バックグラウンドタスクから呼ばれる）。
 pub async fn process_due_twitter_days(
     state: &AppState,
@@ -1361,7 +1515,12 @@ pub async fn process_due_twitter_days(
     let due_days = find_due_unsummarized_days(&inbox, cfg.cutoff_hour, now_utc);
     let mut processed = 0usize;
     for day in due_days {
-        match summarize_and_write_day(state, client, &day).await {
+        if !state.twitter_jobs.try_claim(&day, TwitterJobState::Running) {
+            continue;
+        }
+        let res = summarize_and_write_day(state, client, &day).await;
+        state.twitter_jobs.release(&day);
+        match res {
             Ok(_) => processed += 1,
             Err(err) => {
                 eprintln!("[twitter-diary] failed to summarize {day}: {err}");
@@ -1375,13 +1534,13 @@ pub async fn process_due_twitter_days(
 
 /// バックグラウンドで 5 分おきに締切日をチェックし、自動要約を行う Tokio タスクを起動する。
 pub fn spawn_background_scheduler(state: Arc<AppState>) {
-    let client = reqwest::Client::new();
     tokio::spawn(async move {
         // 起動直後に他の初期化と競合しないよう少し待つ
         tokio::time::sleep(StdDuration::from_secs(10)).await;
         let mut ticker = tokio::time::interval(StdDuration::from_secs(SCHEDULER_POLL_SECS));
         loop {
             ticker.tick().await;
+            let client = state.twitter_jobs.client().clone();
             let _ = process_due_twitter_days(&state, &client, Utc::now()).await;
         }
     });
@@ -1395,6 +1554,8 @@ pub fn spawn_background_scheduler(state: Arc<AppState>) {
 pub struct TwitterAdminQuery {
     pub saved: Option<String>,
     pub generated: Option<String>,
+    pub queued: Option<String>,
+    pub already: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1433,6 +1594,19 @@ pub async fn show_twitter_admin(
 
     let notice = if query.saved.as_deref() == Some("1") {
         Some(("ok", "Twitter 日記の設定を保存しました。".to_string()))
+    } else if let Some(ref day) = query.queued {
+        Some((
+            "ok",
+            format!(
+                "{day} の日記生成をバックグラウンドキューに追加しました（並列上限 {} 件以内で自動実行されます）。",
+                state.twitter_jobs.max_concurrency()
+            ),
+        ))
+    } else if let Some(ref day) = query.already {
+        Some((
+            "ok",
+            format!("{day} は現在すでに待機中または生成中です。"),
+        ))
     } else {
         query.generated.as_ref().map(|day| {
             (
@@ -1502,7 +1676,7 @@ pub async fn post_save_twitter_config(
     Redirect::to("/_admin/twitter?saved=1").into_response()
 }
 
-/// `POST /_admin/twitter/generate` — 指定日の Twitter 日記を今すぐ手動生成・再生成する。
+/// `POST /_admin/twitter/generate` — 指定日の Twitter 日記生成をバックグラウンドキューへ積んで即応答する。
 pub async fn post_generate_twitter_day(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
@@ -1523,18 +1697,13 @@ pub async fn post_generate_twitter_day(
     }
 
     let day = form.day.trim();
-    if !is_valid_diary_date(day) {
-        return render_twitter_admin_page(
-            &state,
-            &session,
-            Some(("error", "日付は YYYY-MM-DD 形式で指定してください。".to_string())),
-        );
-    }
-
-    let client = reqwest::Client::new();
-    match summarize_and_write_day(&state, &client, day).await {
-        Ok(_) => {
-            let redir = format!("/_admin/twitter?generated={}", crate::blog::url_encode(day));
+    match enqueue_twitter_day(Arc::clone(&state), day) {
+        Ok(true) => {
+            let redir = format!("/_admin/twitter?queued={}", crate::blog::url_encode(day));
+            Redirect::to(&redir).into_response()
+        }
+        Ok(false) => {
+            let redir = format!("/_admin/twitter?already={}", crate::blog::url_encode(day));
             Redirect::to(&redir).into_response()
         }
         Err(err) => {
@@ -1551,6 +1720,7 @@ fn render_twitter_admin_page(
 ) -> Response {
     let cfg = state.twitter_config.get();
     let inbox = state.twitter_inbox.snapshot();
+    let active_jobs = state.twitter_jobs.snapshot_active();
     let now = Utc::now();
     let active_day = current_twitter_day(now, cfg.cutoff_hour);
     let grouped = group_tweets_by_day(&inbox.tweets, cfg.cutoff_hour);
@@ -1590,9 +1760,11 @@ fn render_twitter_admin_page(
            <li>拡張機能 API トークン (<code>ISWT_API_TOKEN</code>): {api_token_status}</li>\n\
            <li>OpenKodo API キー (<code>OPENKODO_API_KEY</code>): {openkodo_status}</li>\n\
            <li>OpenKodo Base URL: <code>{}</code></li>\n\
+           <li>OpenKodo 同時実行制限: 最大 <strong>{}</strong> 並列（プラン上限保護）</li>\n\
            <li>現在の集計対象日 (JST {:02}:00 区切り): <code>{}</code></li>\n\
          </ul>\n",
         escape_html(&state.twitter_env.openkodo_base_url),
+        state.twitter_jobs.max_concurrency(),
         cfg.cutoff_hour,
         active_day.format("%Y-%m-%d"),
     ));
@@ -1632,6 +1804,14 @@ fn render_twitter_admin_page(
     ));
 
     body.push_str("<h3>日別まとめステータス・手動生成</h3>\n");
+    if !active_jobs.is_empty() {
+        body.push_str(&format!(
+            "<div class=\"notice\">バックグラウンド生成を実行中です（処理中／順番待ち: <strong>{}</strong> 件・最大 {} 並列）。5 秒後に自動で画面を更新します…</div>\n\
+             <script>setTimeout(function(){{ window.location.replace(\"/_admin/twitter\"); }}, 5000);</script>\n",
+            active_jobs.len(),
+            state.twitter_jobs.max_concurrency(),
+        ));
+    }
     if grouped.is_empty() {
         body.push_str("<p>まだ受信済みのツイートはありません。Edge / Firefox 拡張機能から X を閲覧するとここへ集まります。</p>\n");
     } else {
@@ -1645,7 +1825,21 @@ fn render_twitter_admin_page(
                 continue;
             };
             let window = day_window_label(day, cfg.cutoff_hour);
-            let status_html = if let Some(info) = inbox.summarized_days.get(day_str) {
+            let job_state = active_jobs.get(day_str).copied();
+            let status_html = if let Some(js) = job_state {
+                let label = match js {
+                    TwitterJobState::Queued => "順番待ち...",
+                    TwitterJobState::Running => "生成中...",
+                };
+                if let Some(info) = inbox.summarized_days.get(day_str) {
+                    format!(
+                        "<strong>{label}</strong> <small>(<a href=\"/{}.html\">前回の記事</a>)</small>",
+                        escape_html(&info.slug),
+                    )
+                } else {
+                    format!("<strong>{label}</strong>")
+                }
+            } else if let Some(info) = inbox.summarized_days.get(day_str) {
                 let outdated = if info.tweet_count != items.len() {
                     format!("（取得数更新: {}→{}）", info.tweet_count, items.len())
                 } else {
@@ -1663,6 +1857,12 @@ fn render_twitter_admin_page(
                 "未要約（自動実行待ち）".to_string()
             };
 
+            let btn_html = if job_state.is_some() {
+                "<button type=\"submit\" disabled>処理中</button>".to_string()
+            } else {
+                "<button type=\"submit\">今すぐ生成/再生成</button>".to_string()
+            };
+
             body.push_str(&format!(
                 "<tr>\n\
                  <td><code>{}</code></td>\n\
@@ -1673,7 +1873,7 @@ fn render_twitter_admin_page(
                    <form class=\"inline-form\" method=\"post\" action=\"/_admin/twitter/generate\">\n\
                      <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
                      <input type=\"hidden\" name=\"day\" value=\"{}\">\n\
-                     <button type=\"submit\">今すぐ生成/再生成</button>\n\
+                     {btn_html}\n\
                    </form>\n\
                  </td>\n\
                  </tr>\n",

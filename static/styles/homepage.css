@@ -432,6 +432,17 @@ div.ccenter blockquote {
 	border: 1px #88f dotted;
 	background-color: #fafaff;
 }
+div.ccenter details {
+	border: 1px solid #cce;
+	background-color: #fafaff;
+	padding: 0.35em 0.7em;
+	margin: 0.4em 0 0.8em;
+}
+div.ccenter details summary {
+	cursor: pointer;
+	font-weight: bold;
+	color: #227;
+}
 
 div.ccenter table {
 	margin: 0.5em 0.8em;
