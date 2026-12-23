@@ -1655,17 +1655,24 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
-    // 2. ローカルモック OpenKodo サーバーを起動
+    // 2. ローカルモック OpenKodo サーバーを起動（受信リクエストの中身も保存して後で検査）
+    let captured_requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_requests);
     let mock_router = Router::new().route(
         "/v1/chat/completions",
-        axum::routing::post(|| async {
-            axum::Json(serde_json::json!({
-                "choices": [{
-                    "message": {
-                        "content": "## 見出しは消える\nRust の Twitter 日記機能を実装してテストを通した日。"
-                    }
-                }]
-            }))
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let cap = Arc::clone(&captured_clone);
+            async move {
+                cap.lock().unwrap().push(payload);
+                axum::Json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "content": "## 見出しは消える\n（こっそりメモを広げながら）お兄ちゃん、今日は Rust の Twitter 日記機能を仕上げてテストまで通してたみたいだね。\n\n昨日の作業から続いてて、ゆいもちゃんと見てるんだからね！"
+                        }
+                    }]
+                }))
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1681,6 +1688,25 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
         Some(&mock_base),
         Some("mock-openkodo-key"),
     );
+
+    // 過去日の Twitter 日記・通常日記・未来日の日記を事前に配置（過去は参照され、未来は除外される）
+    fs::create_dir_all(content_dir.join("twitter")).unwrap();
+    fs::create_dir_all(content_dir.join("diary")).unwrap();
+    fs::write(
+        content_dir.join("twitter/2026-12-21.md"),
+        "# 2026-12-21 の Twitter 日記\n<!-- tags: twitter-diary -->\n\n## ゆいの日記\n\n一昨日の夜、お兄ちゃんは仕様を悩んでた。\n\n## ツイートログ\n\n- ダミー\n",
+    )
+    .unwrap();
+    fs::write(
+        content_dir.join("twitter/2026-12-25.md"),
+        "# 2026-12-25 の Twitter 日記\n\n## ゆいの日記\n\n未来のネタバレは参照されないはず。\n",
+    )
+    .unwrap();
+    fs::write(
+        content_dir.join("diary/2026-12-22.md"),
+        "# Docker移行日記\n<!-- tags: diary -->\n\n昨日サーバーの設定を整えた。\n",
+    )
+    .unwrap();
 
     // 3. Bearer 認証の検証 + 設定同期 API
     let (status, _, _) = send_request(
@@ -1844,9 +1870,24 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     let generated_md = fs::read_to_string(content_dir.join("twitter/2026-12-23.md")).unwrap();
     assert!(generated_md.contains("# 2026-12-23 の Twitter 日記"));
     assert!(generated_md.contains("<!-- tags: twitter-diary, alice_dev, Bob_sub -->"));
-    assert!(generated_md.contains("Rust の Twitter 日記機能を実装してテストを通した日。"));
+    assert!(generated_md.contains("## ゆいの日記"));
+    assert!(generated_md.contains("お兄ちゃん、今日は Rust の Twitter 日記機能を仕上げてテストまで通してたみたいだね。"));
     assert!(!generated_md.contains("javascript:alert(1)"));
     assert!(!generated_md.contains("pbs.twimg.com"));
+
+    // モック OpenKodo へ送られたプロンプトに「ゆい口調」「過去日記」「十分長い max_tokens」が含まれ、未来日記が除外されていること
+    {
+        let reqs = captured_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0]["max_tokens"].as_u64().unwrap_or(0) >= 1200);
+        let sys_prompt = reqs[0]["messages"][0]["content"].as_str().unwrap();
+        let user_prompt = reqs[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(sys_prompt.contains("結衣（ゆい）"));
+        assert!(sys_prompt.contains("400〜800文字"));
+        assert!(user_prompt.contains("一昨日の夜、お兄ちゃんは仕様を悩んでた。"));
+        assert!(user_prompt.contains("Docker移行日記"));
+        assert!(!user_prompt.contains("未来のネタバレは参照されないはず。"));
+    }
 
     // 7. 公開ルート検証: /twitter/ には出て、/pagelist.html や /diary/ には混ざらず、/search ではヒットする
     let (status, tw_index) = send_get(&app, "/twitter/", None).await;
@@ -1857,7 +1898,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
 
     let (status, tw_detail) = send_get(&app, "/twitter/2026-12-23.html", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(tw_detail.contains("今日のひとこと要約"));
+    assert!(tw_detail.contains("ゆいの日記"));
     assert!(!tw_detail.contains("他人のツイートは絶対に弾く"));
 
     let (status, pagelist_html) = send_get(&app, "/pagelist.html", None).await;

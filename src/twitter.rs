@@ -13,7 +13,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration as StdDuration, SystemTime, UNIX_EPOCH},
 };
@@ -31,8 +31,9 @@ use tower_cookies::Cookies;
 use crate::{
     AppState,
     auth::{AdminSession, constant_time_eq, require_admin, verify_csrf},
+    blog::{extract_diary_date_from_stem, strip_leading_h1_and_tag_comments},
     content::{is_valid_diary_date, write_atomic},
-    render::{LayoutPage, escape_html, render_layout, render_message_page},
+    render::{LayoutPage, escape_html, extract_title, render_layout, render_message_page},
 };
 
 pub const DEFAULT_OPENKODO_BASE_URL: &str = "https://api.openkodo.dev/v1";
@@ -811,23 +812,193 @@ fn sanitize_summary_text(raw: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
+/// 過去の記事（Twitter 日記・通常日記・未生成日のツイート）から OpenKodo へ渡す文脈情報。
+#[derive(Clone, Debug, Default)]
+pub struct PastDiaryContext {
+    /// `(日付, 日記本文抜粋)` のリスト（新しい順）
+    pub twitter_diaries: Vec<(String, String)>,
+    /// `(日付, タイトル, 本文抜粋)` のリスト（新しい順）
+    pub regular_diaries: Vec<(String, String, String)>,
+    /// まだ `twitter/YYYY-MM-DD.md` が無い過去日のツイート一覧メモ
+    pub ungenerated_days: Vec<(String, Vec<String>)>,
+}
+
+fn extract_twitter_diary_prose(markdown: &str) -> String {
+    let mut in_diary = false;
+    let mut lines = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed == "## ゆいの日記" || trimmed == "## 今日のひとこと要約" {
+            in_diary = true;
+            continue;
+        }
+        if in_diary {
+            if trimmed.starts_with("## ") {
+                break;
+            }
+            lines.push(line);
+        }
+    }
+    truncate_chars(&lines.join("\n"), 450)
+}
+
+fn clean_regular_diary_excerpt(markdown: &str) -> String {
+    let stripped = strip_leading_h1_and_tag_comments(markdown);
+    let mut out = Vec::new();
+    for line in stripped.lines() {
+        let t = line.trim();
+        // ウィジェット行 (`{{...}}`) や画像行 (`![...](...)`) は要約参考には不要なので省く
+        if (t.starts_with("{{") && t.ends_with("}}")) || t.starts_with("![") {
+            continue;
+        }
+        out.push(line);
+    }
+    truncate_chars(&out.join("\n"), 320)
+}
+
+/// 対象日 (`target_day`) より前の過去日について、直近の Twitter 日記・通常日記・未生成ツイートを収集する。
+/// 未来の日付はネタバレ・時系列矛盾を防ぐため意図的に除外する。
+pub fn collect_past_diary_context(
+    content_dir: &Path,
+    target_day: &str,
+    inbox: &TwitterInboxData,
+    cutoff_hour: u8,
+) -> PastDiaryContext {
+    let mut ctx = PastDiaryContext::default();
+    let mut existing_twitter_days = HashSet::new();
+
+    // 1. 過去の Twitter 日記 (`content/twitter/YYYY-MM-DD.md`)
+    let twitter_dir = content_dir.join("twitter");
+    if let Ok(entries) = fs::read_dir(&twitter_dir) {
+        let mut items: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_valid_diary_date(stem) && stem < target_day {
+                items.push((stem.to_string(), path));
+            }
+        }
+        items.sort_by(|a, b| b.0.cmp(&a.0));
+        for (day, path) in items.into_iter().take(4) {
+            if let Ok(md) = fs::read_to_string(&path) {
+                let prose = extract_twitter_diary_prose(&md);
+                if !prose.is_empty() {
+                    existing_twitter_days.insert(day.clone());
+                    ctx.twitter_diaries.push((day, prose));
+                }
+            }
+        }
+    }
+
+    // 2. まだ記事化されていない過去日のツイート（手動で先に直近の日を生成するとき用）
+    let grouped = group_tweets_by_day(&inbox.tweets, cutoff_hour);
+    let mut missing_days: Vec<(String, Vec<TweetItem>)> = grouped
+        .into_iter()
+        .filter(|(d, items)| {
+            d.as_str() < target_day && !existing_twitter_days.contains(d) && !items.is_empty()
+        })
+        .collect();
+    missing_days.sort_by(|a, b| b.0.cmp(&a.0));
+    for (day, items) in missing_days.into_iter().take(2) {
+        let lines: Vec<String> = items
+            .into_iter()
+            .take(8)
+            .map(|t| {
+                format!(
+                    "[{}] @{}: {}",
+                    format_tweet_hhmm_jst(&t.created_at),
+                    t.handle,
+                    truncate_chars(&t.text.replace('\n', " / "), 120)
+                )
+            })
+            .collect();
+        ctx.ungenerated_days.push((day, lines));
+    }
+
+    // 3. 通常の個人日記 (`content/diary/*.md`) の直近記事
+    let diary_dir = content_dir.join("diary");
+    if let Ok(entries) = fs::read_dir(&diary_dir) {
+        let mut items: Vec<(String, String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(date) = extract_diary_date_from_stem(stem) else {
+                continue;
+            };
+            if date.as_str() < target_day {
+                items.push((date, stem.to_string(), path));
+            }
+        }
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (date, stem, path) in items.into_iter().take(3) {
+            if let Ok(md) = fs::read_to_string(&path) {
+                let title = extract_title(&md).unwrap_or(stem);
+                let excerpt = clean_regular_diary_excerpt(&md);
+                if !excerpt.is_empty() {
+                    ctx.regular_diaries.push((date, title, excerpt));
+                }
+            }
+        }
+    }
+
+    ctx
+}
+
 pub fn build_openkodo_prompts(
     day: &str,
     tweets: &[TweetItem],
+    past: &PastDiaryContext,
     extra_prompt: &str,
 ) -> (String, String) {
     let mut system = String::from(
-        "あなたは個人の1日のツイートログを日本語で簡潔に振り返る日記アシスタントです。\n\
-         与えられたツイート一覧だけに基づき、その日の出来事・作業・興味・気分を日本語で 2〜4 文程度（120〜240文字目安）の『今日のひとこと要約』としてまとめてください。\n\
-         出力は要約本文のテキストのみとし、Markdownの見出し（# や ##）、挨拶、前置きは書かないでください。\n\
-         ツイートに書かれていない事実は推測で付け加えないでください。",
+        "あなたは『結衣（ゆい）』という名前の 14 歳の妹として、兄（呼び方：『お兄ちゃん』）のツイートや過去の日記をそっと見ながら毎日付けている『ゆいの観察日記』を書きます。\n\n\
+         キャラクターと口調:\n\
+         - 一人称は『ゆい』、兄は『お兄ちゃん』と呼び、敬語は使わず親しいタメ口で書いてください。\n\
+         - 基本的には優しく健気でお兄ちゃん思いですが、照れ隠しで少しツンとしたり小生意気なツッコミを入れたりします。本当にお兄ちゃんが疲れていたり頑張っている時は、照れを引っ込めて素直に寄り添い労わってください。\n\
+         - 文章の途中に、日記を書いているゆいの自然な仕草・気持ち描写を `（こっそりメモを取りながら）` のように少し混ぜても構いません（やりすぎず読み物として自然に）。\n\n\
+         構成とボリューム:\n\
+         - 『本日のツイートログ』だけでなく、『最近の過去の日記・直近の流れ』も踏まえて、「こないだの続き」「最近の様子」なども繋げながら、その日のお兄ちゃんの一日の様子・頑張り・面白かった言動・生活リズムへの気遣いなどを **400〜800文字程度（3〜4 段落）** のしっかりした読みごたえある日記として書いてください。\n\
+         - 出力は日記本文のテキストのみとし、Markdown の見出し (`#` や `##`) やメタ前置きは書かないでください。\n\
+         - ツイートや過去の日記に書かれていない事実や個人情報は推測で捏造しないでください。",
     );
     if !extra_prompt.trim().is_empty() {
         system.push_str("\n\n追加の指示:\n");
         system.push_str(extra_prompt.trim());
     }
 
-    let mut user = format!("対象日: {day}\n件数: {}件\n\nツイートログ:\n", tweets.len());
+    let mut user = format!("対象日: {day}\n本日のツイート件数: {}件\n\n", tweets.len());
+
+    if !past.twitter_diaries.is_empty() || !past.regular_diaries.is_empty() || !past.ungenerated_days.is_empty() {
+        user.push_str("【参考：お兄ちゃんの最近の過去日記・これまでの流れ（古い話題の振り返り用）】\n");
+        for (d, prose) in &past.twitter_diaries {
+            user.push_str(&format!("- {d} のゆいの Twitter 日記:\n  {}\n", prose.replace('\n', "\n  ")));
+        }
+        for (d, lines) in &past.ungenerated_days {
+            user.push_str(&format!("- {d} の過去ツイートメモ:\n"));
+            for l in lines {
+                user.push_str(&format!("  - {l}\n"));
+            }
+        }
+        for (d, title, excerpt) in &past.regular_diaries {
+            user.push_str(&format!(
+                "- {d} の通常ブログ日記『{title}』:\n  {}\n",
+                excerpt.replace('\n', "\n  ")
+            ));
+        }
+        user.push('\n');
+    }
+
+    user.push_str("【本日のツイートログ（これを中心に観察日記を書く）】\n");
     for item in tweets {
         let hhmm = format_tweet_hhmm_jst(&item.created_at);
         let mut flags = Vec::new();
@@ -861,30 +1032,36 @@ pub fn build_openkodo_prompts(
     (system, user)
 }
 
+pub struct OpenKodoSummaryRequest<'a> {
+    pub base_url: &'a str,
+    pub api_key: &'a str,
+    pub model: &'a str,
+    pub day: &'a str,
+    pub tweets: &'a [TweetItem],
+    pub past: &'a PastDiaryContext,
+    pub extra_prompt: &'a str,
+}
+
 pub async fn request_openkodo_summary(
     client: &reqwest::Client,
-    base_url: &str,
-    api_key: &str,
-    model: &str,
-    day: &str,
-    tweets: &[TweetItem],
-    extra_prompt: &str,
+    params: &OpenKodoSummaryRequest<'_>,
 ) -> Result<String, String> {
-    let (system, user) = build_openkodo_prompts(day, tweets, extra_prompt);
-    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let (system, user) =
+        build_openkodo_prompts(params.day, params.tweets, params.past, params.extra_prompt);
+    let endpoint = format!("{}/chat/completions", params.base_url.trim_end_matches('/'));
     let body = serde_json::json!({
-        "model": model,
+        "model": params.model,
         "messages": [
             { "role": "system", "content": system },
             { "role": "user", "content": user }
         ],
-        "temperature": 0.4,
-        "max_tokens": 500
+        "temperature": 0.65,
+        "max_tokens": 1600
     });
 
     let resp = client
         .post(&endpoint)
-        .bearer_auth(api_key)
+        .bearer_auth(params.api_key)
         .timeout(StdDuration::from_secs(45))
         .json(&body)
         .send()
@@ -918,7 +1095,7 @@ pub async fn request_openkodo_summary(
     Ok(content)
 }
 
-/// 方式②（短い要約＋時系列ツイートログ）の Markdown を組み立てる。
+/// 方式②（ゆいの観察日記＋時系列ツイートログ）の Markdown を組み立てる。
 pub fn format_twitter_diary_markdown(
     day: NaiveDate,
     cutoff_hour: u8,
@@ -937,7 +1114,7 @@ pub fn format_twitter_diary_markdown(
         "# {day_str} の Twitter 日記\n\
          <!-- tags: {} -->\n\n\
          > 集計期間: {}（対象: {} 件）\n\n\
-         ## 今日のひとこと要約\n\n\
+         ## ゆいの日記\n\n\
          {}\n\n\
          ## ツイートログ\n\n",
         tags.join(", "),
@@ -1034,14 +1211,19 @@ pub async fn summarize_and_write_day(
         return Err(format!("{day_str} のツイートが 0 件のためスキップしました。"));
     }
 
+    let past_ctx = collect_past_diary_context(&state.content_dir, day_str, &inbox, cfg.cutoff_hour);
+
     let summary = request_openkodo_summary(
         client,
-        &state.twitter_env.openkodo_base_url,
-        api_key,
-        &cfg.openkodo_model,
-        day_str,
-        &tweets,
-        &cfg.extra_prompt,
+        &OpenKodoSummaryRequest {
+            base_url: &state.twitter_env.openkodo_base_url,
+            api_key,
+            model: &cfg.openkodo_model,
+            day: day_str,
+            tweets: &tweets,
+            past: &past_ctx,
+            extra_prompt: &cfg.extra_prompt,
+        },
     )
     .await?;
 
