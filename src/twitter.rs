@@ -828,38 +828,83 @@ pub async fn api_post_twitter_ingest(
     }
 }
 
-/// -------------------------------------------------------------------------
-/// OpenKodo 要約・Markdown 日記記事生成（方式②：ログ＋短い要約）
-/// -------------------------------------------------------------------------
+// -------------------------------------------------------------------------
+// OpenKodo 要約・Markdown 日記記事生成（方式②：ログ＋短い要約）
+// -------------------------------------------------------------------------
+
+/// OpenKodo の推論系モデル (`glm-5.3`, `deepseek-v4-pro-0813` 等) は
+/// `reasoning_tokens + content` の合計で `max_tokens` を消費するため、
+/// 4096 だと思考だけで枠を使い切り `content` が空 (`""` / キー省略) で返ることがある。
+/// OpenKodo のテキスト系モデルは最低でも 65,536 completion tokens まで対応しているため十分な余裕を確保する。
+const OPENKODO_PRIMARY_MAX_TOKENS: u32 = 24_576;
+const OPENKODO_FALLBACK_MAX_TOKENS: u32 = 32_768;
+const OPENKODO_HTTP_TIMEOUT_SECS: u64 = 180;
 
 #[derive(Deserialize)]
 struct OpenKodoChatResponse {
     choices: Option<Vec<OpenKodoChoice>>,
+    error: Option<serde_json::Value>,
+    usage: Option<OpenKodoUsage>,
+}
+
+#[derive(Deserialize)]
+struct OpenKodoUsage {
+    completion_tokens: Option<u64>,
+    completion_tokens_details: Option<OpenKodoCompletionTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct OpenKodoCompletionTokensDetails {
+    reasoning_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct OpenKodoChoice {
     message: Option<OpenKodoMessage>,
+    finish_reason: Option<String>,
+    response_error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct OpenKodoMessage {
     content: Option<serde_json::Value>,
+    reasoning_content: Option<serde_json::Value>,
+    reasoning: Option<serde_json::Value>,
 }
 
 fn extract_openkodo_content(value: &serde_json::Value) -> Option<String> {
     match value {
-        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::String(s) => {
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s.clone())
+            }
+        }
         serde_json::Value::Array(arr) => {
             let mut joined = String::new();
             for item in arr {
                 if let Some(s) = item.as_str() {
                     joined.push_str(s);
-                } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    continue;
+                }
+                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(kind, "thinking" | "reasoning") {
+                    continue;
+                }
+                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    joined.push_str(t);
+                } else if let Some(t) = item
+                    .get("text")
+                    .and_then(|v| v.get("value"))
+                    .and_then(|v| v.as_str())
+                {
+                    joined.push_str(t);
+                } else if let Some(t) = item.get("content").and_then(|v| v.as_str()) {
                     joined.push_str(t);
                 }
             }
-            if joined.is_empty() {
+            if joined.trim().is_empty() {
                 None
             } else {
                 Some(joined)
@@ -867,6 +912,33 @@ fn extract_openkodo_content(value: &serde_json::Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn value_text_char_len(value: Option<&serde_json::Value>) -> usize {
+    match value {
+        Some(serde_json::Value::String(s)) => s.chars().count(),
+        Some(serde_json::Value::Array(arr)) => arr.iter().filter_map(|v| v.as_str()).map(|s| s.chars().count()).sum(),
+        _ => 0,
+    }
+}
+
+/// 一部の推論モデルが `content` 先頭に `<think>...</think>` を混ぜた場合に除去する。
+fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        if let Some(end) = after_open.find("</think>") {
+            rest = &after_open[end + "</think>".len()..];
+        } else {
+            // 閉じタグが無い途中切れブロックの場合は残りをそのまま捨てないよう終了
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn format_tweet_hhmm_jst(created_at: &str) -> String {
@@ -1175,7 +1247,8 @@ fn fallback_title_from_tweets(tweets: &[TweetItem]) -> String {
 
 /// OpenKodo 応答テキストから 1 行目の `TITLE: ...` と残りの『ゆいの日記』本文を分離する。
 pub fn parse_generated_diary(raw: &str, tweets: &[TweetItem]) -> Option<GeneratedDiary> {
-    let lines: Vec<&str> = raw.trim().lines().collect();
+    let cleaned = strip_think_blocks(raw);
+    let lines: Vec<&str> = cleaned.trim().lines().collect();
     if lines.is_empty() {
         return None;
     }
@@ -1222,28 +1295,109 @@ pub fn parse_generated_diary(raw: &str, tweets: &[TweetItem]) -> Option<Generate
     Some(GeneratedDiary { title, body })
 }
 
-pub async fn request_openkodo_summary(
-    client: &reqwest::Client,
-    params: &OpenKodoSummaryRequest<'_>,
-) -> Result<GeneratedDiary, String> {
-    let (system, user) =
-        build_openkodo_prompts(params.day, params.tweets, params.past, params.extra_prompt);
-    let endpoint = format!("{}/chat/completions", params.base_url.trim_end_matches('/'));
-    let body = serde_json::json!({
-        "model": params.model,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user }
-        ],
-        "temperature": 0.65,
-        "max_tokens": 4096
-    });
+enum OpenKodoAttemptOutcome {
+    Generated(GeneratedDiary),
+    Empty {
+        should_retry_low_reasoning: bool,
+        reason_detail: String,
+    },
+}
 
+fn evaluate_openkodo_response(
+    raw_text: &str,
+    model: &str,
+    tweets: &[TweetItem],
+) -> Result<OpenKodoAttemptOutcome, String> {
+    let parsed: OpenKodoChatResponse = serde_json::from_str(raw_text)
+        .map_err(|e| format!("OpenKodo API JSON パース失敗: {e}"))?;
+
+    if let Some(err) = parsed.error.as_ref().filter(|v| !v.is_null()) {
+        return Err(format!("OpenKodo API エラー応答 ({model}): {err}"));
+    }
+
+    let Some(first_choice) = parsed.choices.and_then(|mut c| {
+        if c.is_empty() {
+            None
+        } else {
+            Some(c.remove(0))
+        }
+    }) else {
+        return Ok(OpenKodoAttemptOutcome::Empty {
+            should_retry_low_reasoning: false,
+            reason_detail: format!("model={model}, choices が空"),
+        });
+    };
+
+    if let Some(err) = first_choice.response_error.as_ref().filter(|v| !v.is_null()) {
+        return Err(format!("OpenKodo API 推論エラー ({model}): {err}"));
+    }
+
+    let finish_reason = first_choice
+        .finish_reason
+        .as_deref()
+        .unwrap_or("unknown");
+    let completion_tokens = parsed
+        .usage
+        .as_ref()
+        .and_then(|u| u.completion_tokens)
+        .unwrap_or(0);
+    let reasoning_tokens = parsed
+        .usage
+        .as_ref()
+        .and_then(|u| u.completion_tokens_details.as_ref())
+        .and_then(|d| d.reasoning_tokens)
+        .unwrap_or(0);
+
+    let Some(message) = first_choice.message else {
+        return Ok(OpenKodoAttemptOutcome::Empty {
+            should_retry_low_reasoning: finish_reason == "length",
+            reason_detail: format!(
+                "model={model}, finish_reason={finish_reason}, completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens}, message=null"
+            ),
+        });
+    };
+
+    let reasoning_chars = value_text_char_len(message.reasoning_content.as_ref())
+        + value_text_char_len(message.reasoning.as_ref());
+
+    if let Some(content_str) = message.content.as_ref().and_then(extract_openkodo_content) {
+        if let Some(generated) = parse_generated_diary(&content_str, tweets) {
+            return Ok(OpenKodoAttemptOutcome::Generated(generated));
+        }
+        let content_chars = content_str.chars().count();
+        return Ok(OpenKodoAttemptOutcome::Empty {
+            should_retry_low_reasoning: finish_reason == "length"
+                || reasoning_chars > 0
+                || reasoning_tokens > 0,
+            reason_detail: format!(
+                "model={model}, finish_reason={finish_reason}, completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens}, reasoning_chars={reasoning_chars}, content_chars={content_chars} (本文が空)"
+            ),
+        });
+    }
+
+    Ok(OpenKodoAttemptOutcome::Empty {
+        should_retry_low_reasoning: finish_reason == "length"
+            || reasoning_chars > 0
+            || reasoning_tokens > 0,
+        reason_detail: format!(
+            "model={model}, finish_reason={finish_reason}, completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens}, reasoning_chars={reasoning_chars}, content=empty"
+        ),
+    })
+}
+
+async fn post_openkodo_completion(
+    client: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+    model: &str,
+    tweets: &[TweetItem],
+) -> Result<OpenKodoAttemptOutcome, String> {
     let resp = client
-        .post(&endpoint)
-        .bearer_auth(params.api_key)
-        .timeout(StdDuration::from_secs(90))
-        .json(&body)
+        .post(endpoint)
+        .bearer_auth(api_key)
+        .timeout(StdDuration::from_secs(OPENKODO_HTTP_TIMEOUT_SECS))
+        .json(body)
         .send()
         .await
         .map_err(|e| format!("OpenKodo API 通信失敗: {e}"))?;
@@ -1259,19 +1413,73 @@ pub async fn request_openkodo_summary(
         return Err(format!("OpenKodo API HTTP {status}: {preview}"));
     }
 
-    let parsed: OpenKodoChatResponse = serde_json::from_str(&raw_text)
-        .map_err(|e| format!("OpenKodo API JSON パース失敗: {e}"))?;
+    evaluate_openkodo_response(&raw_text, model, tweets)
+}
 
-    let generated = parsed
-        .choices
-        .and_then(|c| c.into_iter().next())
-        .and_then(|c| c.message)
-        .and_then(|m| m.content)
-        .and_then(|v| extract_openkodo_content(&v))
-        .and_then(|s| parse_generated_diary(&s, params.tweets))
-        .ok_or_else(|| "OpenKodo API から空の応答が返りました".to_string())?;
+pub async fn request_openkodo_summary(
+    client: &reqwest::Client,
+    params: &OpenKodoSummaryRequest<'_>,
+) -> Result<GeneratedDiary, String> {
+    let (system, user) =
+        build_openkodo_prompts(params.day, params.tweets, params.past, params.extra_prompt);
+    let endpoint = format!("{}/chat/completions", params.base_url.trim_end_matches('/'));
+    let mut body = serde_json::json!({
+        "model": params.model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ],
+        "temperature": 0.65,
+        "max_tokens": OPENKODO_PRIMARY_MAX_TOKENS
+    });
 
-    Ok(generated)
+    let first_detail = match post_openkodo_completion(
+        client,
+        &endpoint,
+        params.api_key,
+        &body,
+        params.model,
+        params.tweets,
+    )
+    .await?
+    {
+        OpenKodoAttemptOutcome::Generated(diary) => return Ok(diary),
+        OpenKodoAttemptOutcome::Empty {
+            should_retry_low_reasoning: false,
+            reason_detail,
+        } => {
+            return Err(format!(
+                "OpenKodo API から空の応答が返りました ({reason_detail})"
+            ));
+        }
+        OpenKodoAttemptOutcome::Empty {
+            should_retry_low_reasoning: true,
+            reason_detail,
+        } => reason_detail,
+    };
+
+    // 推論トークンだけで max_tokens を使い切った場合のみ、推論を抑えつつ上限を増やして 1 回だけ再試行する
+    body["max_tokens"] = serde_json::json!(OPENKODO_FALLBACK_MAX_TOKENS);
+    body["reasoning_effort"] = serde_json::json!("low");
+
+    match post_openkodo_completion(
+        client,
+        &endpoint,
+        params.api_key,
+        &body,
+        params.model,
+        params.tweets,
+    )
+    .await
+    {
+        Ok(OpenKodoAttemptOutcome::Generated(diary)) => Ok(diary),
+        Ok(OpenKodoAttemptOutcome::Empty { reason_detail, .. }) => Err(format!(
+            "OpenKodo API から空の応答が返りました (初回: {first_detail} / 再試行: {reason_detail})"
+        )),
+        Err(retry_err) => Err(format!(
+            "OpenKodo API 再試行も失敗しました (初回: {first_detail} / 再試行: {retry_err})"
+        )),
+    }
 }
 
 /// 方式②（ゆいの観察日記＋時系列ツイートログ）の Markdown を組み立てる。

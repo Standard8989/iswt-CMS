@@ -2197,3 +2197,218 @@ async fn twitter_generate_queue_respects_concurrency_limit() {
         assert!(text.contains("<details>"));
     }
 }
+
+#[tokio::test]
+async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sample_tweet = crate::twitter::TweetItem {
+        id: "7001".to_string(),
+        handle: "alice".to_string(),
+        text: "今日はコンパイルとテストを通した".to_string(),
+        created_at: "2026-12-23T15:00:00+09:00".to_string(),
+        url: "https://x.com/alice/status/7001".to_string(),
+        is_reply: false,
+        is_retweet: false,
+        is_quote: false,
+        quoted_author: None,
+        quoted_text: None,
+        quoted_url: None,
+        source_browser: Some("edge".to_string()),
+        ingested_at: "2026-12-23T15:01:00+09:00".to_string(),
+    };
+    let tweets = vec![sample_tweet];
+    let past = crate::twitter::PastDiaryContext::default();
+    let client = reqwest::Client::new();
+
+    // 1. 初回 max_tokens=24576 で reasoning_content だけ返り content が空でも、
+    //    reasoning_effort=low & max_tokens=32768 の 1 回再試行で <think> 除去しつつ成功すること
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let mode = Arc::new(AtomicUsize::new(0));
+    let reqs_clone = Arc::clone(&requests);
+    let mode_clone = Arc::clone(&mode);
+
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let reqs = Arc::clone(&reqs_clone);
+            let m = Arc::clone(&mode_clone);
+            async move {
+                let n = {
+                    let mut g = reqs.lock().unwrap();
+                    g.push(payload);
+                    g.len()
+                };
+                let cur_mode = m.load(Ordering::SeqCst);
+                let json = match (cur_mode, n) {
+                    // Case 0: glm-5.3 風 (content: "") -> 再試行で <think> 付き正常応答
+                    (0, 1) => serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "length",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "reasoning_content": "長い思考過程だけでトークンを使い切った"
+                            }
+                        }],
+                        "usage": {
+                            "completion_tokens": 24576,
+                            "completion_tokens_details": { "reasoning_tokens": 24576 }
+                        }
+                    }),
+                    (0, _) => serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "<think>表現を整えています</think>\n\nTITLE: 推論リトライ成功\n\n長い思考のあとも再試行で綺麗に日記が書けたよ。"
+                            }
+                        }]
+                    }),
+                    // Case 1: deepseek-v4-pro-0813 風 (content キー欠落) -> 再試行で配列パート応答
+                    (1, 3) => serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "length",
+                            "message": {
+                                "role": "assistant",
+                                "reasoning_content": "think only"
+                            }
+                        }],
+                        "usage": {
+                            "completion_tokens": 24576,
+                            "completion_tokens_details": { "reasoning_tokens": 24576 }
+                        }
+                    }),
+                    (1, _) => serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": [
+                                    { "type": "thinking", "text": "内部思考は混ぜない" },
+                                    { "type": "text", "text": "TITLE: 配列レスポンス\n\n配列パートから本文だけを抽出できたよ。" }
+                                ]
+                            }
+                        }]
+                    }),
+                    // Case 2: 再試行でも空のまま -> 原因診断情報付きのエラーになること
+                    (2, _) => serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "length",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "reasoning_content": "still thinking"
+                            }
+                        }],
+                        "usage": {
+                            "completion_tokens": 32768,
+                            "completion_tokens_details": { "reasoning_tokens": 32768 }
+                        }
+                    }),
+                    // Case 3: HTTP 200 でも response_error を含む場合は上流エラーとして返すこと
+                    _ => serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "error",
+                            "response_error": { "message": "upstream overloaded" },
+                            "message": { "role": "assistant", "content": "" }
+                        }]
+                    }),
+                };
+                axum::Json(json)
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    let base_url = format!("http://{mock_addr}/v1");
+
+    let diary_a = crate::twitter::request_openkodo_summary(
+        &client,
+        &crate::twitter::OpenKodoSummaryRequest {
+            base_url: &base_url,
+            api_key: "test-key",
+            model: "glm-5.3",
+            day: "2026-12-23",
+            tweets: &tweets,
+            past: &past,
+            extra_prompt: "",
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(diary_a.title, "推論リトライ成功");
+    assert_eq!(diary_a.body, "長い思考のあとも再試行で綺麗に日記が書けたよ。");
+    assert!(!diary_a.body.contains("表現を整えています"));
+
+    mode.store(1, Ordering::SeqCst);
+    let diary_b = crate::twitter::request_openkodo_summary(
+        &client,
+        &crate::twitter::OpenKodoSummaryRequest {
+            base_url: &base_url,
+            api_key: "test-key",
+            model: "deepseek-v4-pro-0813",
+            day: "2026-12-23",
+            tweets: &tweets,
+            past: &past,
+            extra_prompt: "",
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(diary_b.title, "配列レスポンス");
+    assert_eq!(diary_b.body, "配列パートから本文だけを抽出できたよ。");
+    assert!(!diary_b.body.contains("内部思考は混ぜない"));
+
+    {
+        let g = requests.lock().unwrap();
+        assert_eq!(g.len(), 4);
+        assert_eq!(g[0]["max_tokens"], 24576);
+        assert!(g[0].get("reasoning_effort").is_none());
+        assert_eq!(g[1]["max_tokens"], 32768);
+        assert_eq!(g[1]["reasoning_effort"], "low");
+        assert_eq!(g[2]["max_tokens"], 24576);
+        assert_eq!(g[3]["max_tokens"], 32768);
+        assert_eq!(g[3]["reasoning_effort"], "low");
+    }
+
+    mode.store(2, Ordering::SeqCst);
+    let err_empty = crate::twitter::request_openkodo_summary(
+        &client,
+        &crate::twitter::OpenKodoSummaryRequest {
+            base_url: &base_url,
+            api_key: "test-key",
+            model: "glm-5.3",
+            day: "2026-12-23",
+            tweets: &tweets,
+            past: &past,
+            extra_prompt: "",
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err_empty.contains("finish_reason=length"));
+    assert!(err_empty.contains("reasoning_tokens=32768"));
+    assert!(err_empty.contains("glm-5.3"));
+
+    mode.store(3, Ordering::SeqCst);
+    let err_upstream = crate::twitter::request_openkodo_summary(
+        &client,
+        &crate::twitter::OpenKodoSummaryRequest {
+            base_url: &base_url,
+            api_key: "test-key",
+            model: "glm-5.3",
+            day: "2026-12-23",
+            tweets: &tweets,
+            past: &past,
+            extra_prompt: "",
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err_upstream.contains("upstream overloaded"));
+}
