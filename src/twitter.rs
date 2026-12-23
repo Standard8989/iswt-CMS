@@ -1302,7 +1302,7 @@ pub fn format_twitter_diary_markdown(
          {}\n\n\
          ## ツイートログ\n\n\
          <details>\n\
-         <summary>元のツイートログを見る（{} 件）</summary>\n\n",
+         <summary>ツイートログ（{}件）</summary>\n\n",
         tags.join(", "),
         day_window_label(day, cutoff_hour),
         tweets.len(),

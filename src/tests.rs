@@ -1877,7 +1877,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     assert!(generated_md.contains("# 2026-12-23「バケツプリンとTwitter日記」"));
     assert!(generated_md.contains("<!-- tags: twitter-diary, alice_dev, Bob_sub -->"));
     assert!(generated_md.contains("## ゆいの日記"));
-    assert!(generated_md.contains("<details>\n<summary>元のツイートログを見る（2 件）</summary>"));
+    assert!(generated_md.contains("<details>\n<summary>ツイートログ（2件）</summary>"));
     assert!(generated_md.contains("お兄ちゃん、今日は Rust の Twitter 日記機能を仕上げてテストまで通してたみたいだね。"));
     assert!(!generated_md.contains("javascript:alert(1)"));
     assert!(!generated_md.contains("pbs.twimg.com"));
@@ -1908,7 +1908,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     assert_eq!(status, StatusCode::OK);
     assert!(tw_detail.contains("ゆいの日記"));
     assert!(tw_detail.contains("<details>"));
-    assert!(tw_detail.contains("<summary>元のツイートログを見る（2 件）</summary>"));
+    assert!(tw_detail.contains("<summary>ツイートログ（2件）</summary>"));
     assert!(!tw_detail.contains("他人のツイートは絶対に弾く"));
 
     let (status, pagelist_html) = send_get(&app, "/pagelist.html", None).await;
