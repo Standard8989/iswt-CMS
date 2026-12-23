@@ -14,6 +14,8 @@ Kukiki-（Perl CGI）から移行するために作成中の、Rust 製軽量 CM
 - `src/site.rs` — ディレクトリ別 `site_title` / `site_comment` 設定 (`data/site_config.json`)
 - `src/tests.rs` — ユニットテスト＆HTTP ルーティング自動テスト
 - `templates/layout.html` — 3ペイン HTML テンプレート（`minijinja`）
+- `Dockerfile` / `docker/entrypoint.sh` — 本番用マルチステージコンテナ定義（`debian:bookworm-slim`）
+- `.github/workflows/deploy.yml` — `main` への push でテスト・`clippy`・GHCR ビルド・VPS 自動反映を実行
 - `static/styles/homepage.css` — 2000年代 `binzume.net` 準拠のレトロ 3ペイン CSS
 - `static/data/` — アップロード画像・添付ファイル保存先（`.gitignore` 対象）
 - `static/counter/` — カウンター用テーマ画像配置先（`.gitignore` 対象。`0..9.{gif,png}` と任意の `_start`/`_end` に対応、未配置時は内蔵レトロ SVG を描画）

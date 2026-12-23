@@ -1,0 +1,9 @@
+.git/
+target/
+content/
+data/
+static/data/
+static/counter/
+GEMINI.md
+HANDOFF.md
+handoff_chat_log.md
