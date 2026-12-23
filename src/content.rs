@@ -45,8 +45,17 @@ pub struct PageSummary {
     pub tags: Vec<String>,
     /// `content/diary/...` 配下かつ日付付きの記事なら `Some("YYYY-MM-DD")`。
     pub diary_date: Option<String>,
+    /// `content/twitter/...` 配下かつ日付付きの記事なら `Some("YYYY-MM-DD")`。
+    pub twitter_date: Option<String>,
     pub body_text: String,
     pub modified: SystemTime,
+}
+
+impl PageSummary {
+    /// 日記または Twitter 日記の投稿日 (`YYYY-MM-DD`) を返す。
+    pub fn post_date(&self) -> Option<&str> {
+        self.diary_date.as_deref().or(self.twitter_date.as_deref())
+    }
 }
 
 /// 同一ファイルシステム上で一時ファイルへ書き込み＋`sync_all`＋`rename`（`persist`）を行い、
@@ -185,6 +194,9 @@ fn collect_pages_recursive(root: &Path, dir: &Path, out: &mut Vec<PageSummary>) 
         let diary_date = slug
             .strip_prefix("diary/")
             .and_then(extract_diary_date_from_stem);
+        let twitter_date = slug
+            .strip_prefix("twitter/")
+            .and_then(extract_diary_date_from_stem);
         let modified = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -196,6 +208,7 @@ fn collect_pages_recursive(root: &Path, dir: &Path, out: &mut Vec<PageSummary>) 
             title,
             tags,
             diary_date,
+            twitter_date,
             body_text,
             modified,
         });
@@ -246,10 +259,18 @@ pub async fn show_page(
         return render_diary_index(&state, session.as_ref(), &query, cal_ym);
     }
 
+    // `/twitter` または `/twitter/` にアクセスした時、`content/twitter/index.md` が無ければ
+    // 自動的に Twitter 日記エントリ (`content/twitter/*.md`) の日付降順まとめページを描画する。
+    if (slug == "twitter" || slug == "twitter/index")
+        && resolve_content_file(&state.content_dir, &slug).is_none()
+    {
+        return render_twitter_index(&state, session.as_ref(), &query, cal_ym);
+    }
+
     render_markdown_page(&state, session.as_ref(), &slug, true, cal_ym).await
 }
 
-/// `GET /pagelist`, `GET /pagelist.html` — サイト内ページ一覧の描画。
+/// `GET /pagelist`, `GET /pagelist.html` — サイト内ページ一覧の描画（Twitter 日記は専用コーナーへ分離）。
 pub async fn show_pagelist(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
@@ -259,7 +280,7 @@ pub async fn show_pagelist(
     let cal_ym = parse_year_month(cal_q.cal.as_deref());
     let pages = collect_pages(&state.content_dir);
     let mut body = String::from("<h1>ページ一覧</h1>\n<ul>\n");
-    for page in &pages {
+    for page in pages.iter().filter(|p| !p.slug.starts_with("twitter/")) {
         body.push_str(&format!(
             "  <li><a href=\"{}\">{}</a></li>\n",
             escape_html(&page.url),
@@ -306,9 +327,12 @@ async fn render_markdown_page(
 
     let tags = extract_tags_from_markdown(&markdown);
     let diary_stem = slug.strip_prefix("diary/");
-    let diary_date = diary_stem.and_then(extract_diary_date_from_stem);
+    let twitter_stem = slug.strip_prefix("twitter/");
+    let post_date = diary_stem
+        .and_then(extract_diary_date_from_stem)
+        .or_else(|| twitter_stem.and_then(extract_diary_date_from_stem));
     let meta_bar = render_page_meta_bar(
-        diary_date.as_deref(),
+        post_date.as_deref(),
         &tags,
         if session.is_some() { diary_stem } else { None },
     );
@@ -369,11 +393,77 @@ async fn render_not_found(
 }
 
 /// `content/diary/*.md` を日付降順・同日内は更新順で並べて `div.entry` 枠で表示するブログ／日記一覧ページ。
+struct DatedSectionConfig {
+    prefix: &'static str,
+    index_slug: &'static str,
+    base_url: &'static str,
+    dir_key: &'static str,
+    page_title: &'static str,
+    heading: &'static str,
+    admin_href: &'static str,
+    admin_label: &'static str,
+    empty_message: &'static str,
+    allow_blog_edit: bool,
+}
+
 fn render_diary_index(
     state: &AppState,
     session: Option<&AdminSession>,
     query: &DiaryIndexQuery,
     cal_ym: Option<(i32, u32)>,
+) -> Response {
+    render_dated_section_index(
+        state,
+        session,
+        query,
+        cal_ym,
+        DatedSectionConfig {
+            prefix: "diary/",
+            index_slug: "diary/index",
+            base_url: "/diary/",
+            dir_key: "diary",
+            page_title: "日記",
+            heading: "日記・技術メモ",
+            admin_href: "/_admin/diary",
+            admin_label: "新しい記事を書く",
+            empty_message: "該当する日記・記事はまだありません。",
+            allow_blog_edit: true,
+        },
+    )
+}
+
+fn render_twitter_index(
+    state: &AppState,
+    session: Option<&AdminSession>,
+    query: &DiaryIndexQuery,
+    cal_ym: Option<(i32, u32)>,
+) -> Response {
+    render_dated_section_index(
+        state,
+        session,
+        query,
+        cal_ym,
+        DatedSectionConfig {
+            prefix: "twitter/",
+            index_slug: "twitter/index",
+            base_url: "/twitter/",
+            dir_key: "twitter",
+            page_title: "Twitter 日記",
+            heading: "Twitter 日記",
+            admin_href: "/_admin/twitter",
+            admin_label: "Twitter 日記管理・手動生成",
+            empty_message: "該当する Twitter 日記はまだありません。",
+            allow_blog_edit: false,
+        },
+    )
+}
+
+fn render_dated_section_index(
+    state: &AppState,
+    session: Option<&AdminSession>,
+    query: &DiaryIndexQuery,
+    cal_ym: Option<(i32, u32)>,
+    cfg: DatedSectionConfig,
 ) -> Response {
     let all_pages = collect_pages(&state.content_dir);
     let date_filter = query.date.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -382,15 +472,15 @@ fn render_diary_index(
 
     let mut entries: Vec<&PageSummary> = all_pages
         .iter()
-        .filter(|p| p.slug.starts_with("diary/") && p.slug != "diary/index")
+        .filter(|p| p.slug.starts_with(cfg.prefix) && p.slug != cfg.index_slug)
         .filter(|p| {
             if let Some(d) = date_filter
-                && p.diary_date.as_deref() != Some(d)
+                && p.post_date() != Some(d)
             {
                 return false;
             }
             if let Some(m) = month_filter
-                && !p.diary_date.as_deref().is_some_and(|d| d.starts_with(m))
+                && !p.post_date().is_some_and(|d| d.starts_with(m))
             {
                 return false;
             }
@@ -404,8 +494,8 @@ fn render_diary_index(
         .collect();
 
     entries.sort_by(|a, b| {
-        b.diary_date
-            .cmp(&a.diary_date)
+        b.post_date()
+            .cmp(&a.post_date())
             .then_with(|| b.modified.cmp(&a.modified))
             .then_with(|| b.slug.cmp(&a.slug))
     });
@@ -415,9 +505,13 @@ fn render_diary_index(
         calendar_ym: cal_ym,
     };
 
-    let mut body = String::from("<h1>日記・技術メモ</h1>\n");
+    let mut body = format!("<h1>{}</h1>\n", escape_html(cfg.heading));
     if session.is_some() {
-        body.push_str("<p><a href=\"/_admin/diary\">新しい記事を書く</a></p>\n");
+        body.push_str(&format!(
+            "<p><a href=\"{}\">{}</a></p>\n",
+            escape_html(cfg.admin_href),
+            escape_html(cfg.admin_label),
+        ));
     }
 
     let mut filters = Vec::new();
@@ -432,28 +526,32 @@ fn render_diary_index(
     }
     if !filters.is_empty() {
         body.push_str(&format!(
-            "<p>絞り込み中（{}） — <a href=\"/diary/\">すべて表示</a></p>\n",
-            filters.join(" / ")
+            "<p>絞り込み中（{}） — <a href=\"{}\">すべて表示</a></p>\n",
+            filters.join(" / "),
+            escape_html(cfg.base_url),
         ));
     }
 
-    // 日記ページ内でもタグからすぐ絞り込めるように一覧を軽く出す。
-    let diary_only: Vec<PageSummary> = all_pages
+    let section_only: Vec<PageSummary> = all_pages
         .iter()
-        .filter(|p| p.slug.starts_with("diary/") && p.slug != "diary/index")
+        .filter(|p| p.slug.starts_with(cfg.prefix) && p.slug != cfg.index_slug)
         .cloned()
         .collect();
-    if !diary_only.is_empty() {
-        body.push_str(&render_tags_html(&diary_only));
+    if !section_only.is_empty() {
+        body.push_str(&render_tags_html(&section_only));
     }
 
     if entries.is_empty() {
-        body.push_str("<p>該当する日記・記事はまだありません。</p>\n");
+        body.push_str(&format!("<p>{}</p>\n", escape_html(cfg.empty_message)));
     } else {
         for page in entries.iter().take(20) {
-            let stem = page.slug.strip_prefix("diary/");
+            let stem = if cfg.allow_blog_edit {
+                page.slug.strip_prefix(cfg.prefix)
+            } else {
+                None
+            };
             let meta = render_page_meta_bar(
-                page.diary_date.as_deref(),
+                page.post_date(),
                 &page.tags,
                 if session.is_some() { stem } else { None },
             );
@@ -472,7 +570,7 @@ fn render_diary_index(
     render_layout_for_page(
         state,
         LayoutPage {
-            page_title: "日記",
+            page_title: cfg.page_title,
             content_html: &body,
             show_breadcrumbs: true,
             status: StatusCode::OK,
@@ -480,7 +578,7 @@ fn render_diary_index(
             edit_slug: None,
         },
         cal_ym,
-        "diary",
+        cfg.dir_key,
     )
 }
 

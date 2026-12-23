@@ -166,7 +166,7 @@ fn generate_random_hex_16() -> String {
 }
 
 /// タイミング攻撃を防ぐための定数時間バイト列比較。
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

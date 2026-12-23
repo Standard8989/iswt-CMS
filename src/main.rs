@@ -19,6 +19,7 @@ mod content;
 mod counter;
 mod render;
 mod site;
+mod twitter;
 mod upload;
 
 #[cfg(test)]
@@ -42,7 +43,12 @@ use axum::{
 use tower_cookies::CookieManagerLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::{auth::AuthState, counter::CounterState, site::SiteConfigState};
+use crate::{
+    auth::AuthState,
+    counter::CounterState,
+    site::SiteConfigState,
+    twitter::{TwitterConfigState, TwitterInboxState, TwitterRuntimeEnv},
+};
 
 /// アプリケーション全体で共有する設定・状態。
 pub struct AppState {
@@ -54,6 +60,9 @@ pub struct AppState {
     pub auth: AuthState,
     pub counter: CounterState,
     pub site_config: SiteConfigState,
+    pub twitter_env: TwitterRuntimeEnv,
+    pub twitter_config: TwitterConfigState,
+    pub twitter_inbox: TwitterInboxState,
 }
 
 #[tokio::main]
@@ -111,6 +120,9 @@ async fn main() {
         "Standard",
         "Standard's homepage",
     );
+    let twitter_env = TwitterRuntimeEnv::load_from_env();
+    let twitter_config = TwitterConfigState::load(PathBuf::from("data/twitter_config.json"), &twitter_env);
+    let twitter_inbox = TwitterInboxState::load(PathBuf::from("data/twitter_inbox.json"));
 
     let state = Arc::new(AppState {
         author: "standard".to_string(),
@@ -121,7 +133,13 @@ async fn main() {
         auth,
         counter,
         site_config,
+        twitter_env,
+        twitter_config,
+        twitter_inbox,
     });
+
+    // バックグラウンドで JST 区切り時刻後の未要約ツイートを自動まとめ生成する
+    twitter::spawn_background_scheduler(Arc::clone(&state));
 
     let app = build_app(state);
 
@@ -171,6 +189,23 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             get(site::show_site_admin).post(site::post_save_site),
         )
         .route("/_admin/site/delete", post(site::post_delete_site))
+        // Twitter 日記管理・ブラウザ拡張向け API
+        .route(
+            "/_admin/twitter",
+            get(twitter::show_twitter_admin).post(twitter::post_save_twitter_config),
+        )
+        .route(
+            "/_admin/twitter/generate",
+            post(twitter::post_generate_twitter_day),
+        )
+        .route(
+            "/_api/twitter/config",
+            get(twitter::api_get_twitter_config).options(twitter::options_api_cors),
+        )
+        .route(
+            "/_api/twitter/ingest",
+            post(twitter::api_post_twitter_ingest).options(twitter::options_api_cors),
+        )
         // ファイル添付・管理（Phase 2：multipart 上限をデフォルト 2MiB から 10MiB 超へ拡張）
         .route("/_admin/files", get(upload::show_files))
         .route(

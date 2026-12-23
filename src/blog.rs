@@ -823,12 +823,10 @@ fn eval_pred(pred: &QueryPred, page: &PageSummary) -> bool {
         QueryPred::Title(kw) => page.title.to_lowercase().contains(kw),
         QueryPred::Tag(tag) => page.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)),
         QueryPred::Since(date) => page
-            .diary_date
-            .as_deref()
+            .post_date()
             .is_some_and(|d| d >= date.as_str()),
         QueryPred::Until(date) => page
-            .diary_date
-            .as_deref()
+            .post_date()
             .is_some_and(|d| d <= date.as_str()),
         QueryPred::AlwaysFalse => false,
     }
@@ -967,12 +965,12 @@ pub async fn show_search(
                 }
             }
             if let Some(s) = since_valid
-                && !page.diary_date.as_deref().is_some_and(|d| d >= s)
+                && !page.post_date().is_some_and(|d| d >= s)
             {
                 return false;
             }
             if let Some(u) = until_valid
-                && !page.diary_date.as_deref().is_some_and(|d| d <= u)
+                && !page.post_date().is_some_and(|d| d <= u)
             {
                 return false;
             }
@@ -981,8 +979,8 @@ pub async fn show_search(
         .collect();
 
     matches.sort_by(|a, b| {
-        b.diary_date
-            .cmp(&a.diary_date)
+        b.post_date()
+            .cmp(&a.post_date())
             .then_with(|| b.modified.cmp(&a.modified))
     });
 
@@ -1032,7 +1030,7 @@ pub async fn show_search(
         } else {
             for page in matches {
                 let snippet = make_search_snippet(&page.body_text, &snippet_terms);
-                let meta = render_page_meta_bar(page.diary_date.as_deref(), &page.tags, None);
+                let meta = render_page_meta_bar(page.post_date(), &page.tags, None);
                 body.push_str(&format!(
                     "<div class='entry'>\n<h2><a href=\"{}\">{}</a></h2>\n{}\n<p>{}</p>\n</div>\n",
                     escape_html(&page.url),

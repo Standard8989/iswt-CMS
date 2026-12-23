@@ -24,12 +24,25 @@ use crate::{
     counter::{CounterState, base64_encode, render_counter_svg},
     render::{WidgetContext, app_version_label, render_markdown, render_markdown_with_widgets},
     site::{SiteConfigState, normalize_dir_key},
+    twitter::{
+        TwitterConfigState, TwitterInboxState, TwitterRuntimeEnv, find_due_unsummarized_days,
+        process_due_twitter_days, twitter_day_for_timestamp,
+    },
     upload::{resolve_unique_upload_filename, sanitize_upload_filename},
 };
 
 const TEST_PASSWORD: &str = "super-secret-test-pw";
 
 fn setup_test_app(cookie_secure: bool) -> (Router, TempDir, std::path::PathBuf) {
+    setup_test_app_with_twitter(cookie_secure, None, None, None).0
+}
+
+fn setup_test_app_with_twitter(
+    cookie_secure: bool,
+    api_token: Option<&str>,
+    openkodo_base_url: Option<&str>,
+    openkodo_api_key: Option<&str>,
+) -> ((Router, TempDir, std::path::PathBuf), Arc<AppState>) {
     let dir = TempDir::new().expect("create temp dir");
     let root = dir.path();
 
@@ -62,6 +75,17 @@ fn setup_test_app(cookie_secure: bool) -> (Router, TempDir, std::path::PathBuf) 
         "Standard",
         "Test site",
     );
+    let twitter_env = TwitterRuntimeEnv {
+        api_token: api_token.map(ToString::to_string),
+        openkodo_api_key: openkodo_api_key.map(ToString::to_string),
+        openkodo_base_url: openkodo_base_url
+            .unwrap_or("https://api.openkodo.dev/v1")
+            .to_string(),
+        default_openkodo_model: "deepseek-v4.1-flash-1214".to_string(),
+        default_handles: Vec::new(),
+    };
+    let twitter_config = TwitterConfigState::load(root.join("data/twitter_config.json"), &twitter_env);
+    let twitter_inbox = TwitterInboxState::load(root.join("data/twitter_inbox.json"));
 
     let state = Arc::new(AppState {
         author: "standard".to_string(),
@@ -72,9 +96,12 @@ fn setup_test_app(cookie_secure: bool) -> (Router, TempDir, std::path::PathBuf) 
         auth,
         counter,
         site_config,
+        twitter_env,
+        twitter_config,
+        twitter_inbox,
     });
 
-    (build_app(state), dir, content_dir)
+    ((build_app(Arc::clone(&state)), dir, content_dir), state)
 }
 
 async fn send_request(
@@ -204,6 +231,7 @@ fn markdown_widgets_expand_recent_pagelist_and_moecounter_safely() {
             title: "トップ".to_string(),
             tags: vec!["紹介".to_string()],
             diary_date: None,
+            twitter_date: None,
             body_text: "# トップ".to_string(),
             modified: SystemTime::UNIX_EPOCH,
         },
@@ -213,6 +241,7 @@ fn markdown_widgets_expand_recent_pagelist_and_moecounter_safely() {
             title: "Rustメモ".to_string(),
             tags: vec!["Rust".to_string(), "日記".to_string()],
             diary_date: Some("2026-11-28".to_string()),
+            twitter_date: None,
             body_text: "# Rustメモ".to_string(),
             modified: SystemTime::UNIX_EPOCH,
         },
@@ -918,6 +947,7 @@ fn query_parser_supports_boolean_ops_parens_tags_and_date_range() {
         title: "Rust Web開発".to_string(),
         tags: vec!["Rust".to_string(), "web".to_string()],
         diary_date: Some("2026-11-28".to_string()),
+        twitter_date: None,
         body_text: "Axum で書いた".to_string(),
         modified: SystemTime::UNIX_EPOCH,
     };
@@ -927,6 +957,7 @@ fn query_parser_supports_boolean_ops_parens_tags_and_date_range() {
         title: "Web日記".to_string(),
         tags: vec!["diary".to_string(), "web".to_string()],
         diary_date: Some("2026-11-15".to_string()),
+        twitter_date: None,
         body_text: "CSS の調整".to_string(),
         modified: SystemTime::UNIX_EPOCH,
     };
@@ -936,6 +967,7 @@ fn query_parser_supports_boolean_ops_parens_tags_and_date_range() {
         title: "CLIツール".to_string(),
         tags: vec!["Rust".to_string()],
         diary_date: Some("2026-11-01".to_string()),
+        twitter_date: None,
         body_text: "CLI".to_string(),
         modified: SystemTime::UNIX_EPOCH,
     };
@@ -1468,4 +1500,379 @@ async fn editor_inline_json_upload_and_attachment_panel_work() {
     assert!(diary_html_after.contains("スクリーンショット (1).png"));
     assert!(diary_html_after.contains("スクリーンショット (1)-2.png"));
     assert!(diary_html_after.contains("<span class='editor-file-count'>2</span>"));
+}
+
+#[test]
+fn twitter_cutoff_hour_and_due_days_work() {
+    // 2026-12-25 06:59:59 JST == 2026-12-24 21:59:59 UTC
+    let before_cutoff = chrono::DateTime::parse_from_rfc3339("2026-12-25T06:59:59+09:00").unwrap();
+    // 2026-12-25 07:00:00 JST == 2026-12-24 22:00:00 UTC
+    let at_cutoff = chrono::DateTime::parse_from_rfc3339("2026-12-25T07:00:00+09:00").unwrap();
+
+    assert_eq!(
+        twitter_day_for_timestamp(before_cutoff, 7).format("%Y-%m-%d").to_string(),
+        "2026-12-24"
+    );
+    assert_eq!(
+        twitter_day_for_timestamp(at_cutoff, 7).format("%Y-%m-%d").to_string(),
+        "2026-12-25"
+    );
+    assert_eq!(
+        twitter_day_for_timestamp(at_cutoff, 0).format("%Y-%m-%d").to_string(),
+        "2026-12-25"
+    );
+
+    let mut inbox = crate::twitter::TwitterInboxData::default();
+    inbox.tweets.push(crate::twitter::TweetItem {
+        id: "1001".to_string(),
+        handle: "alice".to_string(),
+        text: "深夜作業".to_string(),
+        created_at: "2026-12-25T02:00:00+09:00".to_string(),
+        url: "https://x.com/alice/status/1001".to_string(),
+        is_reply: false,
+        is_retweet: false,
+        is_quote: false,
+        quoted_author: None,
+        quoted_text: None,
+        quoted_url: None,
+        source_browser: Some("edge".to_string()),
+        ingested_at: "2026-12-25T02:01:00+09:00".to_string(),
+    });
+
+    // 12/25 06:59 JST 時点では 12/24 分はまだ収集中なので締切到来に含まれない
+    let now_before = before_cutoff.with_timezone(&chrono::Utc);
+    assert!(find_due_unsummarized_days(&inbox, 7, now_before).is_empty());
+
+    // 12/25 07:00 JST を迎えると 12/24 分が確定する
+    let now_at = at_cutoff.with_timezone(&chrono::Utc);
+    assert_eq!(
+        find_due_unsummarized_days(&inbox, 7, now_at),
+        vec!["2026-12-24".to_string()]
+    );
+
+    // 要約済み登録後は対象外、ただし後から別ブラウザ分の1件が増えたら再要約対象になる
+    inbox.summarized_days.insert(
+        "2026-12-24".to_string(),
+        crate::twitter::SummarizedDayInfo {
+            generated_at: "2026-12-25T07:05:00+09:00".to_string(),
+            tweet_count: 1,
+            model: "deepseek-v4.1-flash-1214".to_string(),
+            slug: "twitter/2026-12-24".to_string(),
+        },
+    );
+    assert!(find_due_unsummarized_days(&inbox, 7, now_at).is_empty());
+
+    inbox.tweets.push(crate::twitter::TweetItem {
+        id: "1002".to_string(),
+        handle: "alice".to_string(),
+        text: "朝のツイート".to_string(),
+        created_at: "2026-12-25T05:30:00+09:00".to_string(),
+        url: "https://x.com/alice/status/1002".to_string(),
+        is_reply: false,
+        is_retweet: false,
+        is_quote: false,
+        quoted_author: None,
+        quoted_text: None,
+        quoted_url: None,
+        source_browser: Some("firefox".to_string()),
+        ingested_at: "2026-12-25T05:35:00+09:00".to_string(),
+    });
+    assert_eq!(
+        find_due_unsummarized_days(&inbox, 7, now_at),
+        vec!["2026-12-24".to_string()]
+    );
+}
+
+#[test]
+fn twitter_diary_is_isolated_from_recent_pagelist_and_calendar() {
+    let pages = vec![
+        PageSummary {
+            slug: "index".to_string(),
+            url: "/".to_string(),
+            title: "トップ".to_string(),
+            tags: Vec::new(),
+            diary_date: None,
+            twitter_date: None,
+            body_text: "# トップ".to_string(),
+            modified: SystemTime::UNIX_EPOCH,
+        },
+        PageSummary {
+            slug: "twitter/2026-12-24".to_string(),
+            url: "/twitter/2026-12-24.html".to_string(),
+            title: "2026-12-24 の Twitter 日記".to_string(),
+            tags: vec!["twitter-diary".to_string(), "alice".to_string()],
+            diary_date: None,
+            twitter_date: Some("2026-12-24".to_string()),
+            body_text: "# 2026-12-24 の Twitter 日記".to_string(),
+            modified: SystemTime::UNIX_EPOCH,
+        },
+    ];
+    let md = "\
+### 最近の更新
+{{recent:10}}
+
+### 一覧
+{{pagelist}}
+
+### カレンダー
+{{calendar:2026-12}}
+
+### Twitter日記
+{{twitter_recent:5}}
+";
+    let html = render_markdown_with_widgets(
+        md,
+        &WidgetContext {
+            pages: &pages,
+            calendar_ym: Some((2026, 12)),
+        },
+    );
+
+    let (before_tw, tw_section) = html.split_once("<h3>Twitter日記</h3>").unwrap();
+    assert!(!before_tw.contains("2026-12-24 の Twitter 日記"));
+    assert!(!before_tw.contains("/diary/?date=2026-12-24"));
+    assert!(tw_section.contains("/twitter/2026-12-24.html"));
+    assert!(tw_section.contains("2026-12-24 の Twitter 日記"));
+}
+
+#[tokio::test]
+async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
+    // 1. ISWT_API_TOKEN 未設定時は 503
+    let ((unconf_app, _ug, _), _) = setup_test_app_with_twitter(true, None, None, None);
+    let (status, _, _) = send_request(
+        &unconf_app,
+        Request::builder()
+            .method("GET")
+            .uri("/_api/twitter/config")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 2. ローカルモック OpenKodo サーバーを起動
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            axum::Json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "## 見出しは消える\nRust の Twitter 日記機能を実装してテストを通した日。"
+                    }
+                }]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    let mock_base = format!("http://{mock_addr}/v1");
+
+    let ((app, _guard, content_dir), state) = setup_test_app_with_twitter(
+        true,
+        Some("secret-ext-token"),
+        Some(&mock_base),
+        Some("mock-openkodo-key"),
+    );
+
+    // 3. Bearer 認証の検証 + 設定同期 API
+    let (status, _, _) = send_request(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/_api/twitter/config")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, headers, cfg_body) = send_request(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/_api/twitter/config")
+            .header(header::AUTHORIZATION, "Bearer secret-ext-token")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
+    let cfg_json: serde_json::Value = serde_json::from_str(&cfg_body).unwrap();
+    assert_eq!(cfg_json["cutoff_hour"], 7);
+    assert_eq!(cfg_json["handles"].as_array().unwrap().len(), 0);
+
+    // 4. 管理画面 /_admin/twitter でハンドルを設定
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+    let (status, admin_html) = send_get(&app, "/_admin/twitter", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(admin_html.contains("Twitter 日記管理"));
+
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/twitter",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("enabled", "1"),
+            ("handles", "@Alice_dev, Bob_sub"),
+            ("include_quotes", "1"),
+            ("cutoff_hour", "7"),
+            ("openkodo_model", "deepseek-v4.1-flash-1214"),
+            ("extra_prompt", "簡潔にお願い"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // 5. /_api/twitter/ingest へ Edge と Firefox 想定で送信（他人のツイート/RT/リプライは厳密除外）
+    let ingest_payload = serde_json::json!({
+        "browser": "edge",
+        "tweets": [
+            {
+                "id": "2001",
+                "handle": "alice_dev",
+                "text": "モック連携の設計を詰めた！ <script>evil()</script> {{recent}}",
+                "created_at": "2026-12-23T12:00:00+09:00",
+                "url": "https://x.com/alice_dev/status/2001",
+                "is_reply": false,
+                "is_retweet": false,
+                "is_quote": true,
+                "quoted_author": "@bob_sub",
+                "quoted_text": "サブ垢で引用メモ",
+                "quoted_url": "javascript:alert(1)"
+            },
+            {
+                "id": "2002",
+                "handle": "stranger",
+                "text": "他人のツイートは絶対に弾く",
+                "created_at": "2026-12-23T13:00:00+09:00"
+            },
+            {
+                "id": "2003",
+                "handle": "Alice_dev",
+                "text": "リプライは除外設定中",
+                "created_at": "2026-12-23T14:00:00+09:00",
+                "is_reply": true
+            },
+            {
+                "id": "2004",
+                "handle": "Bob_sub",
+                "text": "リポストは除外設定中",
+                "created_at": "2026-12-23T15:00:00+09:00",
+                "is_retweet": true
+            }
+        ]
+    });
+    let (status, _, ingest_body) = send_request(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/_api/twitter/ingest")
+            .header(header::AUTHORIZATION, "Bearer secret-ext-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(ingest_payload.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let inj: serde_json::Value = serde_json::from_str(&ingest_body).unwrap();
+    assert_eq!(inj["accepted"], 1);
+    assert_eq!(inj["duplicates"], 0);
+    assert_eq!(inj["rejected"], 3);
+
+    // Firefox 側から同一ツイート + もう1件（翌朝 06:30 JST = 12/23 日扱い）を受信
+    let ff_payload = serde_json::json!({
+        "browser": "firefox",
+        "tweets": [
+            {
+                "id": "2001",
+                "handle": "alice_dev",
+                "text": "重複送信",
+                "created_at": "2026-12-23T12:00:00+09:00"
+            },
+            {
+                "id": "2005",
+                "handle": "Bob_sub",
+                "text": "翌朝6時半なので 2026-12-23 分に含まれる",
+                "created_at": "2026-12-24T06:30:00+09:00"
+            }
+        ]
+    });
+    let (status, _, ff_body) = send_request(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/_api/twitter/ingest")
+            .header(header::AUTHORIZATION, "Bearer secret-ext-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(ff_payload.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ff_json: serde_json::Value = serde_json::from_str(&ff_body).unwrap();
+    assert_eq!(ff_json["accepted"], 1);
+    assert_eq!(ff_json["duplicates"], 1);
+
+    // 6. 締切後時刻を想定して OpenKodo 自動まとめを実行
+    let client = reqwest::Client::new();
+    let after_cutoff = chrono::DateTime::parse_from_rfc3339("2026-12-24T07:05:00+09:00")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let processed = process_due_twitter_days(&state, &client, after_cutoff).await;
+    assert_eq!(processed, 1);
+
+    let generated_md = fs::read_to_string(content_dir.join("twitter/2026-12-23.md")).unwrap();
+    assert!(generated_md.contains("# 2026-12-23 の Twitter 日記"));
+    assert!(generated_md.contains("<!-- tags: twitter-diary, alice_dev, Bob_sub -->"));
+    assert!(generated_md.contains("Rust の Twitter 日記機能を実装してテストを通した日。"));
+    assert!(!generated_md.contains("javascript:alert(1)"));
+
+    // 7. 公開ルート検証: /twitter/ には出て、/pagelist.html や /diary/ には混ざらず、/search ではヒットする
+    let (status, tw_index) = send_get(&app, "/twitter/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(tw_index.contains("2026-12-23 の Twitter 日記"));
+    assert!(tw_index.contains("翌朝6時半なので 2026-12-23 分に含まれる"));
+    assert!(!tw_index.contains("<script>evil()</script>"));
+
+    let (status, tw_detail) = send_get(&app, "/twitter/2026-12-23.html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(tw_detail.contains("今日のひとこと要約"));
+    assert!(!tw_detail.contains("他人のツイートは絶対に弾く"));
+
+    let (status, pagelist_html) = send_get(&app, "/pagelist.html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!pagelist_html.contains("/twitter/2026-12-23.html"));
+
+    let (status, diary_html) = send_get(&app, "/diary/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!diary_html.contains("2026-12-23 の Twitter 日記"));
+
+    let (status, search_html) = send_get(
+        &app,
+        "/search?tag=twitter-diary&since=2026-12-23&until=2026-12-23",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(search_html.contains("2026-12-23 の Twitter 日記"));
+    assert!(search_html.contains("/twitter/2026-12-23.html"));
+
+    // 8. 手動再生成フォーム POST /_admin/twitter/generate も 303 リダイレクトで動く
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/twitter/generate",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("day", "2026-12-23")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        "/_admin/twitter?generated=2026-12-23"
+    );
 }

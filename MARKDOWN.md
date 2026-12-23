@@ -186,9 +186,11 @@ $$
 
 | 記法 | 展開される内容 | 備考 |
 | :--- | :--- | :--- |
-| `{{recent}}` | 最近の更新一覧（最大 10 件） | 更新日時降順 |
-| `{{recent:N}}` | 最近の更新一覧（最大 `N` 件） | `1`〜`100` 件 |
-| `{{pagelist}}` | 全ページ一覧 | `menu.md` / `right.md` / `pagelist.md` は除外 |
+| `{{recent}}` | 最近の更新一覧（最大 10 件） | 更新日時降順（Twitter 日記は除外） |
+| `{{recent:N}}` | 最近の更新一覧（最大 `N` 件） | `1`〜`100` 件（Twitter 日記は除外） |
+| `{{twitter_recent}}` | 最近の Twitter 日記一覧（最大 10 件） | `/twitter/` 配下のみ・日付降順 |
+| `{{twitter_recent:N}}` | 最近の Twitter 日記一覧（最大 `N` 件） | `1`〜`100` 件 |
+| `{{pagelist}}` | 全ページ一覧 | `menu.md` / `right.md` / `pagelist.md` / Twitter 日記は除外 |
 | `{{calendar}}` | 当月の月間カレンダー | `?cal=YYYY-MM` と連動、投稿日をリンク化 |
 | `{{calendar:YYYY-MM}}` | 指定年月のカレンダー | 例：`{{calendar:2026-12}}` |
 | `{{tags}}` | サイト内タグ一覧 | 記事数順のタグチップ |

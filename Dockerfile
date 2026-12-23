@@ -1,5 +1,9 @@
 FROM rust:1-bookworm AS builder
 
+# native-tls (OpenSSL) のビルドに必要な開発ヘッダ・pkg-config を明示的に確保
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /build
 
 # 先に依存クレートだけビルドして Docker レイヤキャッシュを効かせる（コード変更時の再ビルド高速化）
@@ -17,7 +21,7 @@ RUN cargo build --release --locked
 
 FROM debian:bookworm-slim AS runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1000 -s /bin/sh appuser
 

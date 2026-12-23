@@ -28,12 +28,15 @@ pub const DEFAULT_LEFT_MARKDOWN: &str = "\
 ### メニュー\n\n\
 - [トップページ](/)\n\
 - [日記](/diary/)\n\
+- [Twitter日記](/twitter/)\n\
 - [検索](/search)\n\
 - [ページ一覧](/pagelist.html)\n\n\
 ### サイト内検索\n\n\
 {{search}}\n\n\
 ### 最近の更新\n\n\
-{{recent}}\n";
+{{recent}}\n\n\
+### 最近の Twitter 日記\n\n\
+{{twitter_recent:5}}\n";
 
 /// 右ペイン (`content/right.md`) が未作成の時に使うデフォルト Markdown。
 pub const DEFAULT_RIGHT_MARKDOWN: &str = "\
@@ -300,15 +303,51 @@ fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<Stri
                 }
                 None => DEFAULT_RECENT_LIMIT,
             };
-            // `&ctx.pages[..limit]` はスライス（C++ の `std::span` / C# の `ReadOnlySpan` 相当）で先頭 N 件だけ借りる。
-            let limit = count.min(ctx.pages.len());
-            Some(render_page_links(&ctx.pages[..limit]))
+            // Twitter 日記は通常ページ一覧・最近の更新からは分離し、専用ウィジェット {{twitter_recent}} へ出す。
+            let recent_pages: Vec<_> = ctx
+                .pages
+                .iter()
+                .filter(|p| !p.slug.starts_with("twitter/"))
+                .take(count)
+                .cloned()
+                .collect();
+            Some(render_page_links(&recent_pages))
+        }
+        "twitter_recent" => {
+            let count = match parts.next() {
+                Some(raw) => {
+                    if parts.next().is_some() {
+                        return None;
+                    }
+                    raw.parse::<usize>().ok()?.clamp(1, MAX_RECENT_LIMIT)
+                }
+                None => DEFAULT_RECENT_LIMIT,
+            };
+            let mut twitter_pages: Vec<_> = ctx
+                .pages
+                .iter()
+                .filter(|p| p.slug.starts_with("twitter/") && p.slug != "twitter/index")
+                .cloned()
+                .collect();
+            twitter_pages.sort_by(|a, b| {
+                b.twitter_date
+                    .cmp(&a.twitter_date)
+                    .then_with(|| b.modified.cmp(&a.modified))
+            });
+            twitter_pages.truncate(count);
+            Some(render_page_links(&twitter_pages))
         }
         "pagelist" => {
             if parts.next().is_some() {
                 return None;
             }
-            Some(render_page_links(ctx.pages))
+            let regular_pages: Vec<_> = ctx
+                .pages
+                .iter()
+                .filter(|p| !p.slug.starts_with("twitter/"))
+                .cloned()
+                .collect();
+            Some(render_page_links(&regular_pages))
         }
         "calendar" => {
             let ym = match parts.next() {

@@ -1,0 +1,1446 @@
+//! Twitter (X) 日記自動収集・日次まとめ生成モジュール。
+//!
+//! ブラウザ拡張機能（Edge / Firefox）が X の閲覧中に受動抽出した自分のツイートを受信し、
+//! `data/twitter_config.json` の設定と `data/twitter_inbox.json` の重複排除ストアを通じて管理する。
+//! 設定した JST 区切り時刻（既定 `7:00`）を過ぎて確定した日次ツイートは、OpenKodo API で
+//! 短いひとこと要約＋時系列ツイートログ（`content/twitter/YYYY-MM-DD.md`）として自動生成される。
+//!
+//! ## C++ / C# / Bevy 経験者向けメモ
+//! - `std::sync::Mutex` はブロックスコープ内でロックして抜けると自動アンロックされる（C++ の `std::lock_guard` 相当）。
+//! - HTTP 通信や非同期ループ（`tokio::spawn`）に跨いで保持する場合は、ロックを握ったまま `.await` しないよう
+//!   必要なデータだけクローン（スナップショット取得）してからロックを解放するのが鉄則だよ。
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration as StdDuration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Redirect, Response},
+};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use tower_cookies::Cookies;
+
+use crate::{
+    AppState,
+    auth::{AdminSession, constant_time_eq, require_admin, verify_csrf},
+    content::{is_valid_diary_date, write_atomic},
+    render::{LayoutPage, escape_html, render_layout, render_message_page},
+};
+
+pub const DEFAULT_OPENKODO_BASE_URL: &str = "https://api.openkodo.dev/v1";
+pub const DEFAULT_OPENKODO_MODEL: &str = "deepseek-v4.1-flash-1214";
+pub const DEFAULT_CUTOFF_HOUR: u8 = 7;
+
+const RETRY_COOLDOWN_SECS: i64 = 1800;
+const SCHEDULER_POLL_SECS: u64 = 300;
+const MAX_TWEET_TEXT_CHARS: usize = 4000;
+const MAX_QUOTED_TEXT_CHARS: usize = 1000;
+
+/// 日本標準時 (JST = UTC+9) の固定オフセットを返す。
+pub fn jst_offset() -> FixedOffset {
+    FixedOffset::east_opt(9 * 3600).expect("valid JST +09:00 offset")
+}
+
+fn unix_now_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn is_valid_handle_chars(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle.len() <= 30
+        && handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// カンマ・読点・改行・空白区切りのハンドル入力を正規化（`@` 除去・重複排除）する。
+pub fn parse_handles_input(raw: &str) -> Vec<String> {
+    let items: Vec<String> = raw
+        .split([',', '、', '\n', '\r', ' ', '\t'])
+        .map(ToString::to_string)
+        .collect();
+    normalize_handles(&items)
+}
+
+/// ハンドル一覧から `@` を取り除き、不正文字を弾き、大文字・小文字無視で重複除去する。
+pub fn normalize_handles(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let cleaned = item.trim().trim_start_matches('@');
+        if !is_valid_handle_chars(cleaned) {
+            continue;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        if seen.insert(lower) {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
+}
+
+/// 環境変数から読み込む秘密鍵や外部エンドポイント設定（ファイルには永続化しない）。
+#[derive(Clone, Debug)]
+pub struct TwitterRuntimeEnv {
+    pub api_token: Option<String>,
+    pub openkodo_api_key: Option<String>,
+    pub openkodo_base_url: String,
+    pub default_openkodo_model: String,
+    pub default_handles: Vec<String>,
+}
+
+impl TwitterRuntimeEnv {
+    pub fn load_from_env() -> Self {
+        let api_token = std::env::var("ISWT_API_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        let openkodo_api_key = std::env::var("OPENKODO_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        let openkodo_base_url = std::env::var("OPENKODO_BASE_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_OPENKODO_BASE_URL.to_string());
+
+        let default_openkodo_model = std::env::var("OPENKODO_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_OPENKODO_MODEL.to_string());
+
+        let default_handles = std::env::var("ISWT_TWITTER_HANDLES")
+            .ok()
+            .map(|v| parse_handles_input(&v))
+            .unwrap_or_default();
+
+        Self {
+            api_token,
+            openkodo_api_key,
+            openkodo_base_url,
+            default_openkodo_model,
+            default_handles,
+        }
+    }
+}
+
+/// VPS 側（`data/twitter_config.json` + `/_admin/twitter`）で一元管理する収集・生成設定。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TwitterConfig {
+    pub enabled: bool,
+    pub handles: Vec<String>,
+    pub include_replies: bool,
+    pub include_retweets: bool,
+    pub include_quotes: bool,
+    pub cutoff_hour: u8,
+    pub openkodo_model: String,
+    pub extra_prompt: String,
+}
+
+impl Default for TwitterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            handles: Vec::new(),
+            include_replies: false,
+            include_retweets: false,
+            include_quotes: true,
+            cutoff_hour: DEFAULT_CUTOFF_HOUR,
+            openkodo_model: DEFAULT_OPENKODO_MODEL.to_string(),
+            extra_prompt: String::new(),
+        }
+    }
+}
+
+impl TwitterConfig {
+    pub fn sanitize(&mut self, fallback_model: &str) {
+        self.handles = normalize_handles(&self.handles);
+        self.cutoff_hour = self.cutoff_hour.min(23);
+        let model = self.openkodo_model.trim();
+        if model.is_empty() {
+            self.openkodo_model = fallback_model.to_string();
+        } else {
+            self.openkodo_model = model.to_string();
+        }
+        self.extra_prompt = self.extra_prompt.trim().to_string();
+    }
+
+    pub fn allows_handle(&self, handle: &str) -> bool {
+        let needle = handle.trim().trim_start_matches('@');
+        self.handles.iter().any(|h| h.eq_ignore_ascii_case(needle))
+    }
+}
+
+pub struct TwitterConfigState {
+    file_path: PathBuf,
+    fallback_model: String,
+    inner: std::sync::Mutex<TwitterConfig>,
+}
+
+impl TwitterConfigState {
+    pub fn load(file_path: PathBuf, env: &TwitterRuntimeEnv) -> Self {
+        let mut cfg = TwitterConfig {
+            handles: env.default_handles.clone(),
+            openkodo_model: env.default_openkodo_model.clone(),
+            ..TwitterConfig::default()
+        };
+
+        if let Ok(raw) = fs::read_to_string(&file_path)
+            && let Ok(parsed) = serde_json::from_str::<TwitterConfig>(&raw)
+        {
+            cfg = parsed;
+        }
+        cfg.sanitize(&env.default_openkodo_model);
+
+        Self {
+            file_path,
+            fallback_model: env.default_openkodo_model.clone(),
+            inner: std::sync::Mutex::new(cfg),
+        }
+    }
+
+    pub fn get(&self) -> TwitterConfig {
+        self.inner
+            .lock()
+            .expect("twitter_config mutex poisoned")
+            .clone()
+    }
+
+    pub fn save(&self, mut next: TwitterConfig) -> std::io::Result<()> {
+        next.sanitize(&self.fallback_model);
+        let json = serde_json::to_vec_pretty(&next)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut guard = self.inner.lock().expect("twitter_config mutex poisoned");
+        write_atomic(&self.file_path, &json)?;
+        *guard = next;
+        Ok(())
+    }
+}
+
+/// サーバー側へ保存する 1 件のツイート。画像 URL は直リンク防止のため保持しない。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TweetItem {
+    pub id: String,
+    pub handle: String,
+    pub text: String,
+    pub created_at: String,
+    pub url: String,
+    #[serde(default)]
+    pub is_reply: bool,
+    #[serde(default)]
+    pub is_retweet: bool,
+    #[serde(default)]
+    pub is_quote: bool,
+    #[serde(default)]
+    pub quoted_author: Option<String>,
+    #[serde(default)]
+    pub quoted_text: Option<String>,
+    #[serde(default)]
+    pub quoted_url: Option<String>,
+    #[serde(default)]
+    pub source_browser: Option<String>,
+    #[serde(default)]
+    pub ingested_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SummarizedDayInfo {
+    pub generated_at: String,
+    pub tweet_count: usize,
+    pub model: String,
+    pub slug: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TwitterInboxData {
+    pub tweets: Vec<TweetItem>,
+    pub summarized_days: BTreeMap<String, SummarizedDayInfo>,
+    pub last_error: Option<String>,
+    pub last_attempt_unix: Option<i64>,
+}
+
+pub struct TwitterInboxState {
+    file_path: PathBuf,
+    inner: std::sync::Mutex<TwitterInboxData>,
+}
+
+impl TwitterInboxState {
+    pub fn load(file_path: PathBuf) -> Self {
+        let data = fs::read_to_string(&file_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<TwitterInboxData>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            file_path,
+            inner: std::sync::Mutex::new(data),
+        }
+    }
+
+    pub fn snapshot(&self) -> TwitterInboxData {
+        self.inner
+            .lock()
+            .expect("twitter_inbox mutex poisoned")
+            .clone()
+    }
+
+    /// 受信済みツイートを ID 重複排除しながら追記し、永続化する。
+    pub fn ingest_items(&self, incoming: Vec<TweetItem>) -> std::io::Result<(usize, usize)> {
+        let mut guard = self.inner.lock().expect("twitter_inbox mutex poisoned");
+        let existing_ids: HashSet<String> = guard.tweets.iter().map(|t| t.id.clone()).collect();
+        let mut new_ids: HashSet<String> = HashSet::new();
+        let mut accepted = 0usize;
+        let mut duplicates = 0usize;
+
+        for item in incoming {
+            if existing_ids.contains(&item.id) || !new_ids.insert(item.id.clone()) {
+                duplicates += 1;
+                continue;
+            }
+            guard.tweets.push(item);
+            accepted += 1;
+        }
+
+        if accepted > 0 {
+            guard
+                .tweets
+                .sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            let json = serde_json::to_vec_pretty(&*guard)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            write_atomic(&self.file_path, &json)?;
+        }
+
+        Ok((accepted, duplicates))
+    }
+
+    pub fn mark_day_summarized(
+        &self,
+        day: &str,
+        info: SummarizedDayInfo,
+    ) -> std::io::Result<()> {
+        let mut guard = self.inner.lock().expect("twitter_inbox mutex poisoned");
+        guard.summarized_days.insert(day.to_string(), info);
+        guard.last_error = None;
+        guard.last_attempt_unix = Some(unix_now_i64());
+        let json = serde_json::to_vec_pretty(&*guard)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        write_atomic(&self.file_path, &json)
+    }
+
+    pub fn record_error(&self, message: String) {
+        let mut guard = self.inner.lock().expect("twitter_inbox mutex poisoned");
+        guard.last_error = Some(message);
+        guard.last_attempt_unix = Some(unix_now_i64());
+        if let Ok(json) = serde_json::to_vec_pretty(&*guard) {
+            let _ = write_atomic(&self.file_path, &json);
+        }
+    }
+}
+
+/// ツイート時刻（UTC や任意のタイムゾーン付き RFC3339）を JST の「Twitter 日記日付」へ変換する。
+///
+/// 例: `cutoff_hour = 7` のとき、`2026-12-25 06:59:59+09:00` は `-7h` されて `2026-12-24`、
+/// `2026-12-25 07:00:00+09:00` は `2026-12-25` になる。
+pub fn twitter_day_for_timestamp(dt: DateTime<FixedOffset>, cutoff_hour: u8) -> NaiveDate {
+    let jst = dt.with_timezone(&jst_offset());
+    let shifted = jst - Duration::hours(i64::from(cutoff_hour.min(23)));
+    shifted.date_naive()
+}
+
+pub fn current_twitter_day(now_utc: DateTime<Utc>, cutoff_hour: u8) -> NaiveDate {
+    twitter_day_for_timestamp(now_utc.with_timezone(&jst_offset()), cutoff_hour)
+}
+
+pub fn day_window_label(day: NaiveDate, cutoff_hour: u8) -> String {
+    let hour = u32::from(cutoff_hour.min(23));
+    let start = day
+        .and_hms_opt(hour, 0, 0)
+        .expect("valid start hour");
+    let end = start + Duration::days(1) - Duration::minutes(1);
+    format!(
+        "{} 〜 {} JST",
+        start.format("%Y-%m-%d %H:%M"),
+        end.format("%m-%d %H:%M")
+    )
+}
+
+/// 受信済みツイートを指定日のグループ (`"YYYY-MM-DD"` -> `Vec<TweetItem>`) にまとめる。
+pub fn group_tweets_by_day(
+    tweets: &[TweetItem],
+    cutoff_hour: u8,
+) -> BTreeMap<String, Vec<TweetItem>> {
+    let mut map: BTreeMap<String, Vec<TweetItem>> = BTreeMap::new();
+    for t in tweets {
+        let Ok(parsed) = DateTime::parse_from_rfc3339(&t.created_at) else {
+            continue;
+        };
+        let day = twitter_day_for_timestamp(parsed, cutoff_hour)
+            .format("%Y-%m-%d")
+            .to_string();
+        map.entry(day).or_default().push(t.clone());
+    }
+    for items in map.values_mut() {
+        items.sort_by(|a, b| {
+            let da = DateTime::parse_from_rfc3339(&a.created_at).ok();
+            let db = DateTime::parse_from_rfc3339(&b.created_at).ok();
+            da.cmp(&db).then_with(|| a.id.cmp(&b.id))
+        });
+    }
+    map
+}
+
+/// 現在の時刻・区切り時刻において、締切を過ぎていてまだ最新件数で要約されていない日の一覧（昇順）を返す。
+pub fn find_due_unsummarized_days(
+    inbox: &TwitterInboxData,
+    cutoff_hour: u8,
+    now_utc: DateTime<Utc>,
+) -> Vec<String> {
+    let active_day = current_twitter_day(now_utc, cutoff_hour);
+    let grouped = group_tweets_by_day(&inbox.tweets, cutoff_hour);
+    let mut due = Vec::new();
+
+    for (day_str, items) in grouped {
+        if items.is_empty() {
+            continue;
+        }
+        let Ok(day) = NaiveDate::parse_from_str(&day_str, "%Y-%m-%d") else {
+            continue;
+        };
+        // まだ締切時刻を過ぎていない当日はスキップする
+        if day >= active_day {
+            continue;
+        }
+        let already_up_to_date = inbox
+            .summarized_days
+            .get(&day_str)
+            .is_some_and(|info| info.tweet_count == items.len());
+        if !already_up_to_date {
+            due.push(day_str);
+        }
+    }
+    due
+}
+
+/// -------------------------------------------------------------------------
+/// ブラウザ拡張向け JSON API (`/_api/twitter/config`, `/_api/twitter/ingest`)
+/// -------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct ExtensionConfigResponse {
+    pub enabled: bool,
+    pub handles: Vec<String>,
+    pub include_replies: bool,
+    pub include_retweets: bool,
+    pub include_quotes: bool,
+    pub cutoff_hour: u8,
+}
+
+#[derive(Deserialize)]
+pub struct IngestRequest {
+    pub browser: Option<String>,
+    pub tweets: Vec<IncomingTweet>,
+}
+
+#[derive(Deserialize)]
+pub struct IncomingTweet {
+    pub id: String,
+    pub handle: String,
+    pub text: String,
+    pub created_at: String,
+    pub url: Option<String>,
+    #[serde(default)]
+    pub is_reply: bool,
+    #[serde(default)]
+    pub is_retweet: bool,
+    #[serde(default)]
+    pub is_quote: bool,
+    pub quoted_author: Option<String>,
+    pub quoted_text: Option<String>,
+    pub quoted_url: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct IngestResponse {
+    pub accepted: usize,
+    pub duplicates: usize,
+    pub rejected: usize,
+    pub disabled: bool,
+}
+
+fn api_cors_headers(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type"),
+    );
+}
+
+fn json_api_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
+    let mut resp = (status, Json(value)).into_response();
+    api_cors_headers(&mut resp);
+    resp
+}
+
+fn json_error_response(status: StatusCode, message: &str) -> Response {
+    json_api_response(status, &serde_json::json!({ "error": message }))
+}
+
+/// `OPTIONS /_api/twitter/*` — Edge / Firefox 拡張機能の CORS プリフライト応答。
+pub async fn options_api_cors() -> Response {
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    api_cors_headers(&mut resp);
+    resp
+}
+
+fn verify_bearer_token(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, &'static str)> {
+    let Some(ref expected) = state.twitter_env.api_token else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ISWT_API_TOKEN is not configured on the server",
+        ));
+    };
+
+    let Some(auth_val) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Missing Authorization Bearer token",
+        ));
+    };
+
+    let Some(token) = auth_val.strip_prefix("Bearer ").map(str::trim) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Authorization header must use Bearer scheme",
+        ));
+    };
+
+    if !constant_time_eq(expected.as_bytes(), token.as_bytes()) {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid API token"));
+    }
+
+    Ok(())
+}
+
+/// `GET /_api/twitter/config` — 拡張機能が VPS 側のフィルタ・ハンドル設定を取得する。
+pub async fn api_get_twitter_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, msg)) = verify_bearer_token(&state, &headers) {
+        return json_error_response(status, msg);
+    }
+
+    let cfg = state.twitter_config.get();
+    let payload = ExtensionConfigResponse {
+        enabled: cfg.enabled,
+        handles: cfg.handles,
+        include_replies: cfg.include_replies,
+        include_retweets: cfg.include_retweets,
+        include_quotes: cfg.include_quotes,
+        cutoff_hour: cfg.cutoff_hour,
+    };
+    json_api_response(StatusCode::OK, &payload)
+}
+
+fn sanitize_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return None;
+        }
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn validate_incoming_tweet(
+    raw: IncomingTweet,
+    cfg: &TwitterConfig,
+    browser: Option<&str>,
+    now_iso: &str,
+) -> Option<TweetItem> {
+    let id = raw.id.trim();
+    if id.is_empty() || id.len() > 32 || !id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    let handle = raw.handle.trim().trim_start_matches('@');
+    if !is_valid_handle_chars(handle) || !cfg.allows_handle(handle) {
+        return None;
+    }
+
+    if raw.is_retweet && !cfg.include_retweets {
+        return None;
+    }
+    if raw.is_reply && !cfg.include_replies {
+        return None;
+    }
+
+    let parsed_dt = DateTime::parse_from_rfc3339(raw.created_at.trim()).ok()?;
+    let created_at = parsed_dt.to_rfc3339();
+
+    let text = truncate_chars(&raw.text, MAX_TWEET_TEXT_CHARS);
+
+    let (is_quote, quoted_author, quoted_text, quoted_url) = if cfg.include_quotes && raw.is_quote {
+        let qa = raw
+            .quoted_author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 60));
+        let qt = raw
+            .quoted_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, MAX_QUOTED_TEXT_CHARS));
+        let qu = raw.quoted_url.as_deref().and_then(sanitize_http_url);
+        if qa.is_some() || qt.is_some() || qu.is_some() {
+            (true, qa, qt, qu)
+        } else {
+            (false, None, None, None)
+        }
+    } else {
+        (false, None, None, None)
+    };
+
+    if text.is_empty() && !is_quote {
+        return None;
+    }
+
+    let url = raw
+        .url
+        .as_deref()
+        .and_then(sanitize_http_url)
+        .unwrap_or_else(|| format!("https://x.com/{handle}/status/{id}"));
+
+    let source_browser = browser
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(|b| truncate_chars(b, 24));
+
+    Some(TweetItem {
+        id: id.to_string(),
+        handle: handle.to_string(),
+        text,
+        created_at,
+        url,
+        is_reply: raw.is_reply,
+        is_retweet: raw.is_retweet,
+        is_quote,
+        quoted_author,
+        quoted_text,
+        quoted_url,
+        source_browser,
+        ingested_at: now_iso.to_string(),
+    })
+}
+
+/// `POST /_api/twitter/ingest` — 拡張機能から送られたツイートを厳密フィルタ＋重複排除して保存する。
+pub async fn api_post_twitter_ingest(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<IngestRequest>,
+) -> Response {
+    if let Err((status, msg)) = verify_bearer_token(&state, &headers) {
+        return json_error_response(status, msg);
+    }
+
+    let cfg = state.twitter_config.get();
+    if !cfg.enabled {
+        return json_api_response(
+            StatusCode::OK,
+            &IngestResponse {
+                accepted: 0,
+                duplicates: 0,
+                rejected: payload.tweets.len(),
+                disabled: true,
+            },
+        );
+    }
+
+    let now_iso = Utc::now().with_timezone(&jst_offset()).to_rfc3339();
+    let browser = payload.browser.as_deref();
+    let mut valid = Vec::new();
+    let mut rejected = 0usize;
+
+    for raw in payload.tweets.into_iter().take(200) {
+        if let Some(item) = validate_incoming_tweet(raw, &cfg, browser, &now_iso) {
+            valid.push(item);
+        } else {
+            rejected += 1;
+        }
+    }
+
+    match state.twitter_inbox.ingest_items(valid) {
+        Ok((accepted, duplicates)) => json_api_response(
+            StatusCode::OK,
+            &IngestResponse {
+                accepted,
+                duplicates,
+                rejected,
+                disabled: false,
+            },
+        ),
+        Err(err) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Failed to persist tweets: {err}"),
+        ),
+    }
+}
+
+/// -------------------------------------------------------------------------
+/// OpenKodo 要約・Markdown 日記記事生成（方式②：ログ＋短い要約）
+/// -------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct OpenKodoChatResponse {
+    choices: Option<Vec<OpenKodoChoice>>,
+}
+
+#[derive(Deserialize)]
+struct OpenKodoChoice {
+    message: Option<OpenKodoMessage>,
+}
+
+#[derive(Deserialize)]
+struct OpenKodoMessage {
+    content: Option<serde_json::Value>,
+}
+
+fn extract_openkodo_content(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(arr) => {
+            let mut joined = String::new();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    joined.push_str(s);
+                } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    joined.push_str(t);
+                }
+            }
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn format_tweet_hhmm_jst(created_at: &str) -> String {
+    DateTime::parse_from_rfc3339(created_at)
+        .map(|dt| dt.with_timezone(&jst_offset()).format("%H:%M").to_string())
+        .unwrap_or_else(|_| "--:--".to_string())
+}
+
+/// ツイート本文中の HTML・CMS ウィジェット記法 (`{{...}}`) を無害化しつつ 1 行ずつ整える。
+fn escape_tweet_text_for_markdown(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace("{{", "&#123;&#123;")
+        .replace("}}", "&#125;&#125;")
+}
+
+/// OpenKodo が返した要約文から不意の先頭見出し (`#`) やウィジェット誤展開を軽く抑止する。
+fn sanitize_summary_text(raw: &str) -> String {
+    let escaped = raw
+        .trim()
+        .replace("<!--", "&lt;!--")
+        .replace("{{", "&#123;&#123;")
+        .replace("}}", "&#125;&#125;");
+
+    let mut lines = Vec::new();
+    for line in escaped.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            let body = trimmed.trim_start_matches('#').trim();
+            if !body.is_empty() {
+                lines.push(body.to_string());
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+pub fn build_openkodo_prompts(
+    day: &str,
+    tweets: &[TweetItem],
+    extra_prompt: &str,
+) -> (String, String) {
+    let mut system = String::from(
+        "あなたは個人の1日のツイートログを日本語で簡潔に振り返る日記アシスタントです。\n\
+         与えられたツイート一覧だけに基づき、その日の出来事・作業・興味・気分を日本語で 2〜4 文程度（120〜240文字目安）の『今日のひとこと要約』としてまとめてください。\n\
+         出力は要約本文のテキストのみとし、Markdownの見出し（# や ##）、挨拶、前置きは書かないでください。\n\
+         ツイートに書かれていない事実は推測で付け加えないでください。",
+    );
+    if !extra_prompt.trim().is_empty() {
+        system.push_str("\n\n追加の指示:\n");
+        system.push_str(extra_prompt.trim());
+    }
+
+    let mut user = format!("対象日: {day}\n件数: {}件\n\nツイートログ:\n", tweets.len());
+    for item in tweets {
+        let hhmm = format_tweet_hhmm_jst(&item.created_at);
+        let mut flags = Vec::new();
+        if item.is_reply {
+            flags.push("reply");
+        }
+        if item.is_retweet {
+            flags.push("repost");
+        }
+        if item.is_quote {
+            flags.push("quote");
+        }
+        let flag_note = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(", "))
+        };
+        user.push_str(&format!(
+            "- [{hhmm}] @{}{flag_note}: {}\n",
+            item.handle,
+            item.text.replace('\n', " / ")
+        ));
+        if item.is_quote
+            && let Some(ref qt) = item.quoted_text
+        {
+            let qa = item.quoted_author.as_deref().unwrap_or("不明");
+            user.push_str(&format!("  引用({qa}): {}\n", qt.replace('\n', " / ")));
+        }
+    }
+
+    (system, user)
+}
+
+pub async fn request_openkodo_summary(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    day: &str,
+    tweets: &[TweetItem],
+    extra_prompt: &str,
+) -> Result<String, String> {
+    let (system, user) = build_openkodo_prompts(day, tweets, extra_prompt);
+    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ],
+        "temperature": 0.4,
+        "max_tokens": 500
+    });
+
+    let resp = client
+        .post(&endpoint)
+        .bearer_auth(api_key)
+        .timeout(StdDuration::from_secs(45))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("OpenKodo API 通信失敗: {e}"))?;
+
+    let status = resp.status();
+    let raw_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("OpenKodo API レスポンス読込失敗: {e}"))?;
+
+    if !status.is_success() {
+        let preview: String = raw_text.chars().take(240).collect();
+        return Err(format!("OpenKodo API HTTP {status}: {preview}"));
+    }
+
+    let parsed: OpenKodoChatResponse = serde_json::from_str(&raw_text)
+        .map_err(|e| format!("OpenKodo API JSON パース失敗: {e}"))?;
+
+    let content = parsed
+        .choices
+        .and_then(|c| c.into_iter().next())
+        .and_then(|c| c.message)
+        .and_then(|m| m.content)
+        .and_then(|v| extract_openkodo_content(&v))
+        .map(|s| sanitize_summary_text(&s))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OpenKodo API から空の応答が返りました".to_string())?;
+
+    Ok(content)
+}
+
+/// 方式②（短い要約＋時系列ツイートログ）の Markdown を組み立てる。
+pub fn format_twitter_diary_markdown(
+    day: NaiveDate,
+    cutoff_hour: u8,
+    tweets: &[TweetItem],
+    summary: &str,
+) -> String {
+    let day_str = day.format("%Y-%m-%d").to_string();
+    let mut tags = vec!["twitter-diary".to_string()];
+    for item in tweets {
+        if !tags.iter().any(|t| t.eq_ignore_ascii_case(&item.handle)) {
+            tags.push(item.handle.clone());
+        }
+    }
+
+    let mut md = format!(
+        "# {day_str} の Twitter 日記\n\
+         <!-- tags: {} -->\n\n\
+         > 集計期間: {}（対象: {} 件）\n\n\
+         ## 今日のひとこと要約\n\n\
+         {}\n\n\
+         ## ツイートログ\n\n",
+        tags.join(", "),
+        day_window_label(day, cutoff_hour),
+        tweets.len(),
+        sanitize_summary_text(summary),
+    );
+
+    for item in tweets {
+        let hhmm = format_tweet_hhmm_jst(&item.created_at);
+        let mut kind_badges = Vec::new();
+        if item.is_retweet {
+            kind_badges.push("RP");
+        }
+        if item.is_reply {
+            kind_badges.push("返信");
+        }
+        if item.is_quote {
+            kind_badges.push("引用");
+        }
+        let badge = if kind_badges.is_empty() {
+            String::new()
+        } else {
+            format!(" `[{}]`", kind_badges.join("/"))
+        };
+
+        md.push_str(&format!(
+            "- **{}** `@{}`{} ([元ツイート]({}))\n",
+            hhmm,
+            escape_tweet_text_for_markdown(&item.handle),
+            badge,
+            item.url
+        ));
+
+        if !item.text.trim().is_empty() {
+            let safe_text = escape_tweet_text_for_markdown(&item.text);
+            for line in safe_text.lines() {
+                let line_trimmed = line.trim();
+                if line_trimmed.is_empty() {
+                    continue;
+                }
+                // リスト項目配下の段落として崩れないよう、先頭記号をエスケープしつつインデントする
+                md.push_str(&format!("  {}\n", line_trimmed));
+            }
+        }
+
+        if item.is_quote {
+            let qa = item
+                .quoted_author
+                .as_deref()
+                .map(escape_tweet_text_for_markdown)
+                .unwrap_or_else(|| "引用元".to_string());
+            let qt = item
+                .quoted_text
+                .as_deref()
+                .map(escape_tweet_text_for_markdown)
+                .unwrap_or_default();
+            if let Some(ref qu) = item.quoted_url {
+                md.push_str(&format!("  > 引用 [{qa}]({qu})"));
+            } else {
+                md.push_str(&format!("  > 引用 {qa}"));
+            }
+            if !qt.is_empty() {
+                md.push_str(": ");
+                md.push_str(&qt.replace('\n', " "));
+            }
+            md.push('\n');
+        }
+        md.push('\n');
+    }
+
+    md
+}
+
+/// 指定された Twitter 日 (`YYYY-MM-DD`) を OpenKodo で要約し、`content/twitter/{day}.md` へ書き出す。
+pub async fn summarize_and_write_day(
+    state: &AppState,
+    client: &reqwest::Client,
+    day_str: &str,
+) -> Result<SummarizedDayInfo, String> {
+    let day = NaiveDate::parse_from_str(day_str, "%Y-%m-%d")
+        .map_err(|_| "日付は YYYY-MM-DD 形式で指定してください。".to_string())?;
+    let api_key = state
+        .twitter_env
+        .openkodo_api_key
+        .as_deref()
+        .ok_or_else(|| "OPENKODO_API_KEY が未設定のため要約を実行できません。".to_string())?;
+
+    let cfg = state.twitter_config.get();
+    let inbox = state.twitter_inbox.snapshot();
+    let mut grouped = group_tweets_by_day(&inbox.tweets, cfg.cutoff_hour);
+    let tweets = grouped.remove(day_str).unwrap_or_default();
+    if tweets.is_empty() {
+        return Err(format!("{day_str} のツイートが 0 件のためスキップしました。"));
+    }
+
+    let summary = request_openkodo_summary(
+        client,
+        &state.twitter_env.openkodo_base_url,
+        api_key,
+        &cfg.openkodo_model,
+        day_str,
+        &tweets,
+        &cfg.extra_prompt,
+    )
+    .await?;
+
+    let markdown = format_twitter_diary_markdown(day, cfg.cutoff_hour, &tweets, &summary);
+    let slug = format!("twitter/{day_str}");
+    let target_path = state.content_dir.join(format!("{slug}.md"));
+    write_atomic(&target_path, markdown.as_bytes())
+        .map_err(|e| format!("記事ファイルの保存に失敗しました: {e}"))?;
+
+    let info = SummarizedDayInfo {
+        generated_at: Utc::now().with_timezone(&jst_offset()).to_rfc3339(),
+        tweet_count: tweets.len(),
+        model: cfg.openkodo_model,
+        slug,
+    };
+    state
+        .twitter_inbox
+        .mark_day_summarized(day_str, info.clone())
+        .map_err(|e| format!("要約履歴の保存に失敗しました: {e}"))?;
+
+    Ok(info)
+}
+
+/// 締切を過ぎた未要約日を検出し、存在する分を順に OpenKodo 要約する（バックグラウンドタスクから呼ばれる）。
+pub async fn process_due_twitter_days(
+    state: &AppState,
+    client: &reqwest::Client,
+    now_utc: DateTime<Utc>,
+) -> usize {
+    if state.twitter_env.openkodo_api_key.is_none() {
+        return 0;
+    }
+    let cfg = state.twitter_config.get();
+    if !cfg.enabled {
+        return 0;
+    }
+
+    let inbox = state.twitter_inbox.snapshot();
+    if let (Some(err), Some(last_attempt)) = (&inbox.last_error, inbox.last_attempt_unix)
+        && !err.is_empty()
+        && unix_now_i64().saturating_sub(last_attempt) < RETRY_COOLDOWN_SECS
+    {
+        return 0;
+    }
+
+    let due_days = find_due_unsummarized_days(&inbox, cfg.cutoff_hour, now_utc);
+    let mut processed = 0usize;
+    for day in due_days {
+        match summarize_and_write_day(state, client, &day).await {
+            Ok(_) => processed += 1,
+            Err(err) => {
+                eprintln!("[twitter-diary] failed to summarize {day}: {err}");
+                state.twitter_inbox.record_error(format!("{day}: {err}"));
+                break;
+            }
+        }
+    }
+    processed
+}
+
+/// バックグラウンドで 5 分おきに締切日をチェックし、自動要約を行う Tokio タスクを起動する。
+pub fn spawn_background_scheduler(state: Arc<AppState>) {
+    let client = reqwest::Client::new();
+    tokio::spawn(async move {
+        // 起動直後に他の初期化と競合しないよう少し待つ
+        tokio::time::sleep(StdDuration::from_secs(10)).await;
+        let mut ticker = tokio::time::interval(StdDuration::from_secs(SCHEDULER_POLL_SECS));
+        loop {
+            ticker.tick().await;
+            let _ = process_due_twitter_days(&state, &client, Utc::now()).await;
+        }
+    });
+}
+
+/// -------------------------------------------------------------------------
+/// 管理 UI (`/_admin/twitter`, `/_admin/twitter/generate`)
+/// -------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct TwitterAdminQuery {
+    pub saved: Option<String>,
+    pub generated: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct TwitterConfigForm {
+    csrf_token: String,
+    #[serde(default)]
+    enabled: Option<String>,
+    handles: String,
+    #[serde(default)]
+    include_replies: Option<String>,
+    #[serde(default)]
+    include_retweets: Option<String>,
+    #[serde(default)]
+    include_quotes: Option<String>,
+    cutoff_hour: String,
+    openkodo_model: String,
+    extra_prompt: String,
+}
+
+#[derive(Deserialize)]
+pub struct TwitterGenerateForm {
+    csrf_token: String,
+    day: String,
+}
+
+/// `GET /_admin/twitter` — Twitter 日記の収集設定・日別まとめ状況・手動生成画面。
+pub async fn show_twitter_admin(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Query(query): Query<TwitterAdminQuery>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+
+    let notice = if query.saved.as_deref() == Some("1") {
+        Some(("ok", "Twitter 日記の設定を保存しました。".to_string()))
+    } else {
+        query.generated.as_ref().map(|day| {
+            (
+                "ok",
+                format!("{day} の Twitter 日記を要約・保存しました。"),
+            )
+        })
+    };
+
+    render_twitter_admin_page(&state, &session, notice)
+}
+
+/// `POST /_admin/twitter` — 設定を `data/twitter_config.json` へ保存する。
+pub async fn post_save_twitter_config(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    axum::extract::Form(form): axum::extract::Form<TwitterConfigForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::FORBIDDEN,
+            "CSRF エラー",
+            "不正なリクエスト（CSRF トークン不一致）です。",
+        );
+    }
+
+    let handles = parse_handles_input(&form.handles);
+    let cutoff_hour: u8 = match form.cutoff_hour.trim().parse::<u8>() {
+        Ok(h) if h <= 23 => h,
+        _ => {
+            return render_twitter_admin_page(
+                &state,
+                &session,
+                Some((
+                    "error",
+                    "1日の区切り時刻 (cutoff_hour) は 0〜23 の整数で指定してください。".to_string(),
+                )),
+            );
+        }
+    };
+
+    let next = TwitterConfig {
+        enabled: form.enabled.is_some(),
+        handles,
+        include_replies: form.include_replies.is_some(),
+        include_retweets: form.include_retweets.is_some(),
+        include_quotes: form.include_quotes.is_some(),
+        cutoff_hour,
+        openkodo_model: form.openkodo_model.trim().to_string(),
+        extra_prompt: form.extra_prompt.trim().to_string(),
+    };
+
+    if let Err(err) = state.twitter_config.save(next) {
+        return render_twitter_admin_page(
+            &state,
+            &session,
+            Some(("error", format!("設定保存に失敗しました: {err}"))),
+        );
+    }
+
+    Redirect::to("/_admin/twitter?saved=1").into_response()
+}
+
+/// `POST /_admin/twitter/generate` — 指定日の Twitter 日記を今すぐ手動生成・再生成する。
+pub async fn post_generate_twitter_day(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    axum::extract::Form(form): axum::extract::Form<TwitterGenerateForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::FORBIDDEN,
+            "CSRF エラー",
+            "不正なリクエスト（CSRF トークン不一致）です。",
+        );
+    }
+
+    let day = form.day.trim();
+    if !is_valid_diary_date(day) {
+        return render_twitter_admin_page(
+            &state,
+            &session,
+            Some(("error", "日付は YYYY-MM-DD 形式で指定してください。".to_string())),
+        );
+    }
+
+    let client = reqwest::Client::new();
+    match summarize_and_write_day(&state, &client, day).await {
+        Ok(_) => {
+            let redir = format!("/_admin/twitter?generated={}", crate::blog::url_encode(day));
+            Redirect::to(&redir).into_response()
+        }
+        Err(err) => {
+            state.twitter_inbox.record_error(format!("{day}: {err}"));
+            render_twitter_admin_page(&state, &session, Some(("error", err)))
+        }
+    }
+}
+
+fn render_twitter_admin_page(
+    state: &AppState,
+    session: &AdminSession,
+    notice: Option<(&str, String)>,
+) -> Response {
+    let cfg = state.twitter_config.get();
+    let inbox = state.twitter_inbox.snapshot();
+    let now = Utc::now();
+    let active_day = current_twitter_day(now, cfg.cutoff_hour);
+    let grouped = group_tweets_by_day(&inbox.tweets, cfg.cutoff_hour);
+
+    let mut body = String::from(
+        "<h1>Twitter 日記管理</h1>\n\
+         <p><a href=\"/twitter/\">公開中の Twitter 日記一覧を見る</a></p>\n",
+    );
+
+    if let Some((kind, msg)) = notice {
+        let cls = if kind == "ok" { "notice ok" } else { "notice error" };
+        body.push_str(&format!("<div class=\"{cls}\">{}</div>\n", escape_html(&msg)));
+    }
+
+    if let Some(ref err) = inbox.last_error {
+        body.push_str(&format!(
+            "<div class=\"notice error\">直近の自動要約エラー: {}</div>\n",
+            escape_html(err)
+        ));
+    }
+
+    let api_token_status = if state.twitter_env.api_token.is_some() {
+        "<strong>設定済み</strong>"
+    } else {
+        "<span class=\"error-text\">未設定</span>（<code>ISWT_API_TOKEN</code> を設定すると拡張機能 API が有効になります）"
+    };
+    let openkodo_status = if state.twitter_env.openkodo_api_key.is_some() {
+        "<strong>設定済み</strong>"
+    } else {
+        "<span class=\"error-text\">未設定</span>（<code>OPENKODO_API_KEY</code> を設定すると自動要約が有効になります）"
+    };
+
+    body.push_str(&format!(
+        "<div class=\"entry\">\n\
+         <h2>接続・環境変数ステータス</h2>\n\
+         <ul>\n\
+           <li>拡張機能 API トークン (<code>ISWT_API_TOKEN</code>): {api_token_status}</li>\n\
+           <li>OpenKodo API キー (<code>OPENKODO_API_KEY</code>): {openkodo_status}</li>\n\
+           <li>OpenKodo Base URL: <code>{}</code></li>\n\
+           <li>現在の集計対象日 (JST {:02}:00 区切り): <code>{}</code></li>\n\
+         </ul>\n\
+         </div>\n",
+        escape_html(&state.twitter_env.openkodo_base_url),
+        cfg.cutoff_hour,
+        active_day.format("%Y-%m-%d"),
+    ));
+
+    let enabled_checked = if cfg.enabled { " checked" } else { "" };
+    let quotes_checked = if cfg.include_quotes { " checked" } else { "" };
+    let replies_checked = if cfg.include_replies { " checked" } else { "" };
+    let retweets_checked = if cfg.include_retweets { " checked" } else { "" };
+    let handles_text = cfg.handles.join(", ");
+
+    body.push_str(&format!(
+        "<form class=\"cms-form\" method=\"post\" action=\"/_admin/twitter\">\n\
+         <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
+         <h2>収集・まとめ設定（拡張機能へ自動同期）</h2>\n\
+         <p><label><input type=\"checkbox\" name=\"enabled\" value=\"1\"{enabled_checked}> Twitter 日記の収集・自動生成を有効にする</label></p>\n\
+         <p><label for=\"tw-handles\">対象ハンドル（<code>@</code> なし・カンマ区切り）:</label><br>\n\
+         <input id=\"tw-handles\" type=\"text\" name=\"handles\" size=\"60\" value=\"{}\"></p>\n\
+         <p>\n\
+           <label><input type=\"checkbox\" name=\"include_quotes\" value=\"1\"{quotes_checked}> 引用ツイート（引用元の本文/リンク）を含める</label><br>\n\
+           <label><input type=\"checkbox\" name=\"include_replies\" value=\"1\"{replies_checked}> リプライを含める</label><br>\n\
+           <label><input type=\"checkbox\" name=\"include_retweets\" value=\"1\"{retweets_checked}> リポスト (RT) を含める</label>\n\
+         </p>\n\
+         <p><label for=\"tw-cutoff\">1日の区切り時刻（JST・0〜23 時）:</label>\n\
+         <input id=\"tw-cutoff\" type=\"number\" name=\"cutoff_hour\" min=\"0\" max=\"23\" value=\"{}\"> 時\n\
+         <small>（例: 7 時なら 当日 07:00 〜 翌日 06:59 JST を 1 日分として集計）</small></p>\n\
+         <p><label for=\"tw-model\">OpenKodo モデル名:</label><br>\n\
+         <input id=\"tw-model\" type=\"text\" name=\"openkodo_model\" size=\"40\" value=\"{}\"></p>\n\
+         <p><label for=\"tw-prompt\">追加プロンプト（任意）:</label><br>\n\
+         <textarea id=\"tw-prompt\" name=\"extra_prompt\" rows=\"3\" cols=\"60\">{}</textarea></p>\n\
+         <p><input type=\"submit\" value=\"設定を保存する\"></p>\n\
+         </form>\n",
+        escape_html(&session.csrf_token),
+        escape_html(&handles_text),
+        cfg.cutoff_hour,
+        escape_html(&cfg.openkodo_model),
+        escape_html(&cfg.extra_prompt),
+    ));
+
+    body.push_str("<h2>日別まとめステータス・手動生成</h2>\n");
+    if grouped.is_empty() {
+        body.push_str("<p>まだ受信済みのツイートはありません。Edge / Firefox 拡張機能から X を閲覧するとここへ集まります。</p>\n");
+    } else {
+        body.push_str(
+            "<table border=\"1\" cellpadding=\"5\" cellspacing=\"0\">\n\
+             <thead><tr><th>日付</th><th>集計期間</th><th>件数</th><th>状態</th><th>操作</th></tr></thead>\n\
+             <tbody>\n",
+        );
+        for (day_str, items) in grouped.iter().rev() {
+            let Ok(day) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d") else {
+                continue;
+            };
+            let window = day_window_label(day, cfg.cutoff_hour);
+            let status_html = if let Some(info) = inbox.summarized_days.get(day_str) {
+                let outdated = if info.tweet_count != items.len() {
+                    format!("（取得数更新: {}→{}）", info.tweet_count, items.len())
+                } else {
+                    String::new()
+                };
+                format!(
+                    "<a href=\"/{}.html\">公開済み</a>{} <small>({})</small>",
+                    escape_html(&info.slug),
+                    escape_html(&outdated),
+                    escape_html(&info.model),
+                )
+            } else if day >= active_day {
+                "収集中（締切前）".to_string()
+            } else {
+                "未要約（自動実行待ち）".to_string()
+            };
+
+            body.push_str(&format!(
+                "<tr>\n\
+                 <td><code>{}</code></td>\n\
+                 <td><small>{}</small></td>\n\
+                 <td>{} 件</td>\n\
+                 <td>{}</td>\n\
+                 <td>\n\
+                   <form class=\"inline-form\" method=\"post\" action=\"/_admin/twitter/generate\">\n\
+                     <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
+                     <input type=\"hidden\" name=\"day\" value=\"{}\">\n\
+                     <button type=\"submit\">今すぐ生成/再生成</button>\n\
+                   </form>\n\
+                 </td>\n\
+                 </tr>\n",
+                escape_html(day_str),
+                escape_html(&window),
+                items.len(),
+                status_html,
+                escape_html(&session.csrf_token),
+                escape_html(day_str),
+            ));
+        }
+        body.push_str("</tbody>\n</table>\n");
+    }
+
+    if !inbox.tweets.is_empty() {
+        body.push_str("<h2>最近取り込んだツイート（新しい順 15 件）</h2>\n<ul>\n");
+        for item in inbox.tweets.iter().rev().take(15) {
+            let preview: String = item.text.chars().take(80).collect();
+            let browser = item.source_browser.as_deref().unwrap_or("-");
+            body.push_str(&format!(
+                "  <li><code>{}</code> <strong>@{}</strong> [{}]: {} (<a href=\"{}\" target=\"_blank\" rel=\"noopener\">元</a>)</li>\n",
+                escape_html(&item.created_at),
+                escape_html(&item.handle),
+                escape_html(browser),
+                escape_html(&preview),
+                escape_html(&item.url),
+            ));
+        }
+        body.push_str("</ul>\n");
+    }
+
+    render_layout(
+        state,
+        LayoutPage {
+            page_title: "Twitter 日記管理",
+            content_html: &body,
+            show_breadcrumbs: true,
+            status: StatusCode::OK,
+            session: Some(session),
+            edit_slug: None,
+        },
+    )
+}
