@@ -1730,20 +1730,30 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
 
     // 5. /_api/twitter/ingest へ Edge と Firefox 想定で送信（他人のツイート/RT/リプライは厳密除外）
     let ingest_payload = serde_json::json!({
+        "schema_version": 1,
+        "source": "x-web",
         "browser": "edge",
+        "collected_at": "2026-12-23T12:01:00Z",
         "tweets": [
             {
                 "id": "2001",
                 "handle": "alice_dev",
+                "display_name": "アリス",
                 "text": "モック連携の設計を詰めた！ <script>evil()</script> {{recent}}",
                 "created_at": "2026-12-23T12:00:00+09:00",
                 "url": "https://x.com/alice_dev/status/2001",
+                "page_url": "https://x.com/home",
                 "is_reply": false,
+                "reply_to": [],
                 "is_retweet": false,
+                "reposted_by": null,
                 "is_quote": true,
                 "quoted_author": "@bob_sub",
+                "quoted_handle": "bob_sub",
                 "quoted_text": "サブ垢で引用メモ",
-                "quoted_url": "javascript:alert(1)"
+                "quoted_url": "javascript:alert(1)",
+                "media_urls": ["https://pbs.twimg.com/media/should_ignore.jpg"],
+                "external_links": ["https://example.com/note"]
             },
             {
                 "id": "2002",
@@ -1831,6 +1841,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     assert!(generated_md.contains("<!-- tags: twitter-diary, alice_dev, Bob_sub -->"));
     assert!(generated_md.contains("Rust の Twitter 日記機能を実装してテストを通した日。"));
     assert!(!generated_md.contains("javascript:alert(1)"));
+    assert!(!generated_md.contains("pbs.twimg.com"));
 
     // 7. 公開ルート検証: /twitter/ には出て、/pagelist.html や /diary/ には混ざらず、/search ではヒットする
     let (status, tw_index) = send_get(&app, "/twitter/", None).await;

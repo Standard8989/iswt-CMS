@@ -451,6 +451,9 @@ pub struct ExtensionConfigResponse {
     pub cutoff_hour: u8,
 }
 
+/// 拡張機能 v1 汎用ペイロードの後方互換（`schema_version`, `source`, `collected_at`,
+/// `display_name`, `media_urls` などの未知フィールドは安全に受け流しつつ、CMS 側で
+/// 直リンク禁止方針に反する画像 URL 等は保存しない）を保った受信リクエスト。
 #[derive(Deserialize)]
 pub struct IngestRequest {
     pub browser: Option<String>,
