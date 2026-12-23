@@ -392,10 +392,34 @@ pub fn render_tags_html(pages: &[PageSummary]) -> String {
     html
 }
 
+#[derive(Clone, Copy)]
+enum CalendarKind {
+    Diary,
+    Twitter,
+}
+
 /// `{{calendar}}` ウィジェット用の 2000 年代風 `<table>` 月間カレンダー HTML を生成する。
 ///
 /// 投稿がある日だけ太字リンク (`/diary/?date=YYYY-MM-DD`) になり、`«` / `»` で `?cal=YYYY-MM` を切り替える。
 pub fn render_calendar_html(pages: &[PageSummary], target_ym: Option<(i32, u32)>) -> String {
+    render_calendar_html_for(pages, target_ym, CalendarKind::Diary)
+}
+
+/// `{{twitter_calendar}}` ウィジェット用の Twitter 日記向け月間カレンダー HTML を生成する。
+///
+/// Twitter 日記がある日だけ太字リンク (`/twitter/?date=YYYY-MM-DD`) になり、`«` / `»` で `?cal=YYYY-MM` を切り替える。
+pub fn render_twitter_calendar_html(
+    pages: &[PageSummary],
+    target_ym: Option<(i32, u32)>,
+) -> String {
+    render_calendar_html_for(pages, target_ym, CalendarKind::Twitter)
+}
+
+fn render_calendar_html_for(
+    pages: &[PageSummary],
+    target_ym: Option<(i32, u32)>,
+    kind: CalendarKind,
+) -> String {
     let today = Local::now().date_naive();
     let (year, month) = target_ym.unwrap_or((today.year(), today.month()));
     let Some(first) = NaiveDate::from_ymd_opt(year, month, 1) else {
@@ -413,7 +437,11 @@ pub fn render_calendar_html(pages: &[PageSummary], target_ym: Option<(i32, u32)>
     let prefix = format!("{year:04}-{month:02}-");
     let mut post_days: HashSet<u32> = HashSet::new();
     for page in pages {
-        if let Some(ref d) = page.diary_date
+        let date_opt = match kind {
+            CalendarKind::Diary => page.diary_date.as_deref(),
+            CalendarKind::Twitter => page.twitter_date.as_deref(),
+        };
+        if let Some(d) = date_opt
             && let Some(day_str) = d.strip_prefix(&prefix)
             && let Ok(day) = day_str.parse::<u32>()
         {
@@ -473,9 +501,13 @@ pub fn render_calendar_html(pages: &[PageSummary], target_ym: Option<(i32, u32)>
                 format!(" class=\"{}\"", classes.join(" "))
             };
 
+            let date_base = match kind {
+                CalendarKind::Diary => "/diary/?date=",
+                CalendarKind::Twitter => "/twitter/?date=",
+            };
             if has_post {
                 html.push_str(&format!(
-                    "<td{class_attr}><a href=\"/diary/?date={year:04}-{month:02}-{day:02}\">{day}</a></td>"
+                    "<td{class_attr}><a href=\"{date_base}{year:04}-{month:02}-{day:02}\">{day}</a></td>"
                 ));
             } else {
                 html.push_str(&format!("<td{class_attr}>{day}</td>"));

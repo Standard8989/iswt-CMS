@@ -191,8 +191,10 @@ $$
 | `{{twitter_recent}}` | 最近の Twitter 日記一覧（最大 10 件） | `/twitter/` 配下のみ・日付降順 |
 | `{{twitter_recent:N}}` | 最近の Twitter 日記一覧（最大 `N` 件） | `1`〜`100` 件 |
 | `{{pagelist}}` | 全ページ一覧 | `menu.md` / `right.md` / `pagelist.md` / Twitter 日記は除外 |
-| `{{calendar}}` | 当月の月間カレンダー | `?cal=YYYY-MM` と連動、投稿日をリンク化 |
+| `{{calendar}}` | 当月の月間カレンダー | `?cal=YYYY-MM` と連動、通常日記の投稿日をリンク化 |
 | `{{calendar:YYYY-MM}}` | 指定年月のカレンダー | 例：`{{calendar:2026-12}}` |
+| `{{twitter_calendar}}` | 当月の Twitter 日記カレンダー | `?cal=YYYY-MM` と連動、`/twitter/?date=...` へリンク |
+| `{{twitter_calendar:YYYY-MM}}` | 指定年月の Twitter 日記カレンダー | 例：`{{twitter_calendar:2026-12}}` |
 | `{{tags}}` | サイト内タグ一覧 | 記事数順のタグチップ |
 | `{{search}}` | サイト内検索フォーム | `/search` へ送信 |
 | `{{moecounter}}` | 自前アクセスカウンター | 既定名 `standard-dev`・既定テーマ `rule34` |

@@ -12,7 +12,10 @@ use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd, html};
 use crate::{
     AppState,
     auth::AdminSession,
-    blog::{render_calendar_html, render_search_box_html, render_tags_html},
+    blog::{
+        render_calendar_html, render_search_box_html, render_tags_html,
+        render_twitter_calendar_html,
+    },
     content::{PageSummary, collect_pages},
     counter::is_safe_counter_token,
 };
@@ -350,16 +353,12 @@ fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<Stri
             Some(render_page_links(&regular_pages))
         }
         "calendar" => {
-            let ym = match parts.next() {
-                Some(raw) => {
-                    if parts.next().is_some() {
-                        return None;
-                    }
-                    Some(crate::blog::parse_year_month(Some(raw))?)
-                }
-                None => ctx.calendar_ym,
-            };
+            let ym = parse_calendar_ym_arg(&mut parts, ctx.calendar_ym)?;
             Some(render_calendar_html(ctx.pages, ym))
+        }
+        "twitter_calendar" => {
+            let ym = parse_calendar_ym_arg(&mut parts, ctx.calendar_ym)?;
+            Some(render_twitter_calendar_html(ctx.pages, ym))
         }
         "tags" => {
             if parts.next().is_some() {
@@ -398,6 +397,21 @@ fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<Stri
             ))
         }
         _ => None,
+    }
+}
+
+fn parse_calendar_ym_arg<'a>(
+    parts: &mut impl Iterator<Item = &'a str>,
+    default_ym: Option<(i32, u32)>,
+) -> Option<Option<(i32, u32)>> {
+    match parts.next() {
+        Some(raw) => {
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(Some(crate::blog::parse_year_month(Some(raw))?))
+        }
+        None => Some(default_ym),
     }
 }
 

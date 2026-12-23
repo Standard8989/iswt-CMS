@@ -1619,6 +1619,9 @@ fn twitter_diary_is_isolated_from_recent_pagelist_and_calendar() {
 
 ### Twitter日記
 {{twitter_recent:5}}
+
+### Twitterカレンダー
+{{twitter_calendar:2026-12}}
 ";
     let html = render_markdown_with_widgets(
         md,
@@ -1631,8 +1634,10 @@ fn twitter_diary_is_isolated_from_recent_pagelist_and_calendar() {
     let (before_tw, tw_section) = html.split_once("<h3>Twitter日記</h3>").unwrap();
     assert!(!before_tw.contains("2026-12-24 の Twitter 日記"));
     assert!(!before_tw.contains("/diary/?date=2026-12-24"));
+    assert!(!before_tw.contains("/twitter/?date=2026-12-24"));
     assert!(tw_section.contains("/twitter/2026-12-24.html"));
     assert!(tw_section.contains("2026-12-24 の Twitter 日記"));
+    assert!(tw_section.contains("/twitter/?date=2026-12-24"));
 }
 
 #[tokio::test]
