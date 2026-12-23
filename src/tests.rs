@@ -1890,6 +1890,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
         let sys_prompt = reqs[0]["messages"][0]["content"].as_str().unwrap();
         let user_prompt = reqs[0]["messages"][1]["content"].as_str().unwrap();
         assert!(sys_prompt.contains("結衣（ゆい）"));
+        assert!(sys_prompt.contains("第三者の読者"));
         assert!(sys_prompt.contains("TITLE: "));
         assert!(sys_prompt.contains("500〜1,000文字"));
         assert!(user_prompt.contains("一昨日の夜、お兄ちゃんは仕様を悩んでた。"));
