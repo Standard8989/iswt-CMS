@@ -11,7 +11,7 @@
 //!   必要なデータだけクローン（スナップショット取得）してからロックを解放するのが鉄則だよ。
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -329,7 +329,8 @@ impl TwitterConfigState {
     }
 }
 
-/// サーバー側へ保存する 1 件のツイート。画像 URL は直リンク防止のため保持しない。
+/// サーバー側へ保存する 1 件のツイート。
+/// 画像 URL (`media_urls`) は OpenKodo AI 要約への視覚入力にのみ使い、公開 Markdown には直リンク出力しない。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TweetItem {
     pub id: String,
@@ -349,6 +350,8 @@ pub struct TweetItem {
     pub quoted_text: Option<String>,
     #[serde(default)]
     pub quoted_url: Option<String>,
+    #[serde(default)]
+    pub media_urls: Vec<String>,
     #[serde(default)]
     pub source_browser: Option<String>,
     #[serde(default)]
@@ -397,23 +400,36 @@ impl TwitterInboxState {
     }
 
     /// 受信済みツイートを ID 重複排除しながら追記し、永続化する。
+    /// 既に保存済みのツイートに画像 URL が未設定で、後から届いた場合にのみ `media_urls` を補完する。
     pub fn ingest_items(&self, incoming: Vec<TweetItem>) -> std::io::Result<(usize, usize)> {
         let mut guard = self.inner.lock().expect("twitter_inbox mutex poisoned");
-        let existing_ids: HashSet<String> = guard.tweets.iter().map(|t| t.id.clone()).collect();
-        let mut new_ids: HashSet<String> = HashSet::new();
+        let mut id_to_idx: HashMap<String, usize> = guard
+            .tweets
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (t.id.clone(), idx))
+            .collect();
         let mut accepted = 0usize;
         let mut duplicates = 0usize;
+        let mut dirty = false;
 
         for item in incoming {
-            if existing_ids.contains(&item.id) || !new_ids.insert(item.id.clone()) {
+            if let Some(&idx) = id_to_idx.get(&item.id) {
+                if guard.tweets[idx].media_urls.is_empty() && !item.media_urls.is_empty() {
+                    guard.tweets[idx].media_urls = item.media_urls;
+                    dirty = true;
+                }
                 duplicates += 1;
                 continue;
             }
+            let next_idx = guard.tweets.len();
+            id_to_idx.insert(item.id.clone(), next_idx);
             guard.tweets.push(item);
             accepted += 1;
+            dirty = true;
         }
 
-        if accepted > 0 {
+        if dirty {
             guard
                 .tweets
                 .sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
@@ -544,12 +560,12 @@ pub struct ExtensionConfigResponse {
     pub include_replies: bool,
     pub include_retweets: bool,
     pub include_quotes: bool,
+    pub include_media: bool,
     pub cutoff_hour: u8,
 }
 
 /// 拡張機能 v1 汎用ペイロードの後方互換（`schema_version`, `source`, `collected_at`,
-/// `display_name`, `media_urls` などの未知フィールドは安全に受け流しつつ、CMS 側で
-/// 直リンク禁止方針に反する画像 URL 等は保存しない）を保った受信リクエスト。
+/// `display_name`, `external_links` などの未知フィールドは安全に受け流す）を保った受信リクエスト。
 #[derive(Deserialize)]
 pub struct IngestRequest {
     pub browser: Option<String>,
@@ -572,6 +588,8 @@ pub struct IncomingTweet {
     pub quoted_author: Option<String>,
     pub quoted_text: Option<String>,
     pub quoted_url: Option<String>,
+    #[serde(default)]
+    pub media_urls: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -663,6 +681,7 @@ pub async fn api_get_twitter_config(
         include_replies: cfg.include_replies,
         include_retweets: cfg.include_retweets,
         include_quotes: cfg.include_quotes,
+        include_media: true,
         cutoff_hour: cfg.cutoff_hour,
     };
     json_api_response(StatusCode::OK, &payload)
@@ -677,6 +696,24 @@ fn sanitize_http_url(raw: &str) -> Option<String> {
         return Some(trimmed.to_string());
     }
     None
+}
+
+fn sanitize_https_media_urls(raw_urls: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_urls {
+        let trimmed = raw.trim();
+        if !trimmed.starts_with("https://") || trimmed.len() > 1024 {
+            continue;
+        }
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -743,7 +780,9 @@ fn validate_incoming_tweet(
         (false, None, None, None)
     };
 
-    if text.is_empty() && !is_quote {
+    let media_urls = sanitize_https_media_urls(raw.media_urls);
+
+    if text.is_empty() && !is_quote && media_urls.is_empty() {
         return None;
     }
 
@@ -770,6 +809,7 @@ fn validate_incoming_tweet(
         quoted_author,
         quoted_text,
         quoted_url,
+        media_urls,
         source_browser,
         ingested_at: now_iso.to_string(),
     })
@@ -1121,12 +1161,7 @@ pub fn collect_past_diary_context(
     ctx
 }
 
-pub fn build_openkodo_prompts(
-    day: &str,
-    tweets: &[TweetItem],
-    past: &PastDiaryContext,
-    extra_prompt: &str,
-) -> (String, String) {
+fn build_openkodo_system_prompt(extra_prompt: &str) -> String {
     let mut system = String::from(
         "あなたは『結衣（ゆい）』という 14 歳の妹として、大好きなお兄ちゃんの日常や過去の出来事をそばで見ながら書いている公開日記『ゆいの観察日記』を綴ります。\n\n\
          いちばん大事なこと（血の通った感情表現と語り口）:\n\
@@ -1144,6 +1179,7 @@ pub fn build_openkodo_prompts(
          - **1 行目**に必ず `TITLE: ` に続けて、読者が思わず中身を開きたくなる感情のこもった短いタイトル（**8〜20 文字程度**、カギ括弧 `「」` 不要、例: `TITLE: バケツプリンと深夜の実装`）を書いてください。\n\
          - **2 行目**は空行にし、**3 行目以降**に本文を **500〜1,000文字程度（3〜5 段落）** で書いてください。\n\
          - 時刻表みたいに順番になぞる作業報告はやめて、その日いちばん心が動いた流れを 2〜3 個選んで会話みたいに自然に繋いでください（意味の薄い一言だけの投稿は無理に拾わなくて OK）。\n\
+         - 画像が添付されている時は、写真やスクリーンショットに写っている内容（料理や飲み物・ゲーム画面・作業画面・風景や可愛いもの等）も自然に読み取って、妹らしい反応やツッコミ・感想に活かしてください。\n\
          - 専門用語・ネットスラング・過去の経緯（こないだから格闘していた〇〇など）が出る時は、教科書みたいに説明するのではなく、「なんか難しそうな〇〇って仕組みを夜中まで弄っててさ」のように妹目線の自然な言い換えで、背景を知らない読者にも雰囲気が伝わるようにしてください。\n\
          - 「ツイート」「X の投稿」「AI要約」などのメタ言葉や、書かれていない事実の捏造、仮定・予定（「〜したら困る」等）と既成事実の取り違えはしないでください。\n\
          - 本文出力には Markdown の見出し (`#` や `##`) や前置きコメントは書かないでください。",
@@ -1152,10 +1188,16 @@ pub fn build_openkodo_prompts(
         system.push_str("\n\n追加の指示:\n");
         system.push_str(extra_prompt.trim());
     }
+    system
+}
 
-    let mut user = format!("対象日: {day}\n本日のツイート件数: {}件\n\n", tweets.len());
+fn build_openkodo_user_header(day: &str, tweets_len: usize, past: &PastDiaryContext) -> String {
+    let mut user = format!("対象日: {day}\n本日のツイート件数: {tweets_len}件\n\n");
 
-    if !past.twitter_diaries.is_empty() || !past.regular_diaries.is_empty() || !past.ungenerated_days.is_empty() {
+    if !past.twitter_diaries.is_empty()
+        || !past.regular_diaries.is_empty()
+        || !past.ungenerated_days.is_empty()
+    {
         user.push_str("【参考：お兄ちゃんの最近の過去日記・これまでの流れ（読者向け文脈の補足用）】\n");
         for (d, prose) in &past.twitter_diaries {
             user.push_str(&format!("- {d} のゆいの Twitter 日記:\n  {}\n", prose.replace('\n', "\n  ")));
@@ -1176,37 +1218,83 @@ pub fn build_openkodo_prompts(
     }
 
     user.push_str("【本日のツイートログ（これをもとに外部読者向けの公開観察日記を書く）】\n");
+    user
+}
+
+fn format_single_tweet_prompt_block(item: &TweetItem) -> String {
+    let hhmm = format_tweet_hhmm_jst(&item.created_at);
+    let mut flags = Vec::new();
+    if item.is_reply {
+        flags.push("reply".to_string());
+    }
+    if item.is_retweet {
+        flags.push("repost".to_string());
+    }
+    if item.is_quote {
+        flags.push("quote".to_string());
+    }
+    if !item.media_urls.is_empty() {
+        flags.push(format!("画像{}枚", item.media_urls.len()));
+    }
+    let flag_note = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", flags.join(", "))
+    };
+    let text_part = if item.text.trim().is_empty() && !item.media_urls.is_empty() {
+        "（画像のみの投稿）".to_string()
+    } else {
+        item.text.replace('\n', " / ")
+    };
+    let mut out = format!("- [{hhmm}] @{}{flag_note}: {}\n", item.handle, text_part);
+    if item.is_quote
+        && let Some(ref qt) = item.quoted_text
+    {
+        let qa = item.quoted_author.as_deref().unwrap_or("不明");
+        out.push_str(&format!("  引用({qa}): {}\n", qt.replace('\n', " / ")));
+    }
+    out
+}
+
+/// テキスト版の `user` 文字列と、画像付きツイートがある場合は OpenAI 互換マルチモーダル配列を返す。
+pub fn build_openkodo_user_content(
+    day: &str,
+    tweets: &[TweetItem],
+    past: &PastDiaryContext,
+) -> (String, serde_json::Value) {
+    let header = build_openkodo_user_header(day, tweets.len(), past);
+    let mut plain_text = header.clone();
+    let has_any_images = tweets.iter().any(|t| !t.media_urls.is_empty());
+
     for item in tweets {
-        let hhmm = format_tweet_hhmm_jst(&item.created_at);
-        let mut flags = Vec::new();
-        if item.is_reply {
-            flags.push("reply");
-        }
-        if item.is_retweet {
-            flags.push("repost");
-        }
-        if item.is_quote {
-            flags.push("quote");
-        }
-        let flag_note = if flags.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", flags.join(", "))
-        };
-        user.push_str(&format!(
-            "- [{hhmm}] @{}{flag_note}: {}\n",
-            item.handle,
-            item.text.replace('\n', " / ")
-        ));
-        if item.is_quote
-            && let Some(ref qt) = item.quoted_text
-        {
-            let qa = item.quoted_author.as_deref().unwrap_or("不明");
-            user.push_str(&format!("  引用({qa}): {}\n", qt.replace('\n', " / ")));
-        }
+        plain_text.push_str(&format_single_tweet_prompt_block(item));
     }
 
-    (system, user)
+    if !has_any_images {
+        return (plain_text.clone(), serde_json::Value::String(plain_text));
+    }
+
+    let mut parts: Vec<serde_json::Value> = Vec::new();
+    let mut text_buf = header;
+
+    for item in tweets {
+        text_buf.push_str(&format_single_tweet_prompt_block(item));
+        if !item.media_urls.is_empty() {
+            parts.push(serde_json::json!({ "type": "text", "text": text_buf }));
+            text_buf = String::new();
+            for url in &item.media_urls {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": url }
+                }));
+            }
+        }
+    }
+    if !text_buf.is_empty() {
+        parts.push(serde_json::json!({ "type": "text", "text": text_buf }));
+    }
+
+    (plain_text, serde_json::Value::Array(parts))
 }
 
 pub struct OpenKodoSummaryRequest<'a> {
@@ -1428,20 +1516,22 @@ pub async fn request_openkodo_summary(
     client: &reqwest::Client,
     params: &OpenKodoSummaryRequest<'_>,
 ) -> Result<GeneratedDiary, String> {
-    let (system, user) =
-        build_openkodo_prompts(params.day, params.tweets, params.past, params.extra_prompt);
+    let system = build_openkodo_system_prompt(params.extra_prompt);
+    let (plain_user_text, user_content) =
+        build_openkodo_user_content(params.day, params.tweets, params.past);
+    let has_images = user_content.is_array();
     let endpoint = format!("{}/chat/completions", params.base_url.trim_end_matches('/'));
     let mut body = serde_json::json!({
         "model": params.model,
         "messages": [
             { "role": "system", "content": system },
-            { "role": "user", "content": user }
+            { "role": "user", "content": user_content }
         ],
         "temperature": 0.72,
         "max_tokens": OPENKODO_PRIMARY_MAX_TOKENS
     });
 
-    let first_detail = match post_openkodo_completion(
+    let primary_res = post_openkodo_completion(
         client,
         &endpoint,
         params.api_key,
@@ -1449,8 +1539,29 @@ pub async fn request_openkodo_summary(
         params.model,
         params.tweets,
     )
-    .await?
-    {
+    .await;
+
+    // 添付画像の取得失敗 (404 等) やテキスト専用モデルで HTTP 4xx になった場合はテキストのみでフォールバックする
+    let outcome = match primary_res {
+        Err(err) if has_images && err.starts_with("OpenKodo API HTTP 4") => {
+            eprintln!(
+                "[twitter-diary] multimodal OpenKodo request failed ({err}); falling back to text-only"
+            );
+            body["messages"][1]["content"] = serde_json::Value::String(plain_user_text);
+            post_openkodo_completion(
+                client,
+                &endpoint,
+                params.api_key,
+                &body,
+                params.model,
+                params.tweets,
+            )
+            .await?
+        }
+        other => other?,
+    };
+
+    let first_detail = match outcome {
         OpenKodoAttemptOutcome::Generated(diary) => return Ok(diary),
         OpenKodoAttemptOutcome::Empty {
             should_retry_low_reasoning: false,
@@ -1528,15 +1639,18 @@ pub fn format_twitter_diary_markdown(
 
     for item in tweets {
         let hhmm = format_tweet_hhmm_jst(&item.created_at);
-        let mut kind_badges = Vec::new();
+        let mut kind_badges: Vec<String> = Vec::new();
         if item.is_retweet {
-            kind_badges.push("RP");
+            kind_badges.push("RP".to_string());
         }
         if item.is_reply {
-            kind_badges.push("返信");
+            kind_badges.push("返信".to_string());
         }
         if item.is_quote {
-            kind_badges.push("引用");
+            kind_badges.push("引用".to_string());
+        }
+        if !item.media_urls.is_empty() {
+            kind_badges.push(format!("画像{}枚", item.media_urls.len()));
         }
         let badge = if kind_badges.is_empty() {
             String::new()
@@ -2109,11 +2223,17 @@ fn render_twitter_admin_page(
         for item in inbox.tweets.iter().rev().take(15) {
             let preview: String = item.text.chars().take(80).collect();
             let browser = item.source_browser.as_deref().unwrap_or("-");
+            let media_note = if item.media_urls.is_empty() {
+                String::new()
+            } else {
+                format!(" [画像{}枚]", item.media_urls.len())
+            };
             body.push_str(&format!(
-                "  <li><code>{}</code> <strong>@{}</strong> [{}]: {} (<a href=\"{}\" target=\"_blank\" rel=\"noopener\">元</a>)</li>\n",
+                "  <li><code>{}</code> <strong>@{}</strong> [{}{}]: {} (<a href=\"{}\" target=\"_blank\" rel=\"noopener\">元</a>)</li>\n",
                 escape_html(&item.created_at),
                 escape_html(&item.handle),
                 escape_html(browser),
+                escape_html(&media_note),
                 escape_html(&preview),
                 escape_html(&item.url),
             ));

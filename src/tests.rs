@@ -1541,6 +1541,7 @@ fn twitter_cutoff_hour_and_due_days_work() {
         quoted_author: None,
         quoted_text: None,
         quoted_url: None,
+        media_urls: Vec::new(),
         source_browser: Some("edge".to_string()),
         ingested_at: "2026-12-25T02:01:00+09:00".to_string(),
     });
@@ -1580,6 +1581,7 @@ fn twitter_cutoff_hour_and_due_days_work() {
         quoted_author: None,
         quoted_text: None,
         quoted_url: None,
+        media_urls: Vec::new(),
         source_browser: Some("firefox".to_string()),
         ingested_at: "2026-12-25T05:35:00+09:00".to_string(),
     });
@@ -1740,6 +1742,7 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     assert_eq!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
     let cfg_json: serde_json::Value = serde_json::from_str(&cfg_body).unwrap();
     assert_eq!(cfg_json["cutoff_hour"], 7);
+    assert_eq!(cfg_json["include_media"], true);
     assert_eq!(cfg_json["handles"].as_array().unwrap().len(), 0);
 
     // 4. 管理画面 /_admin/twitter でハンドルを設定
@@ -1879,16 +1882,38 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     assert!(generated_md.contains("## ゆいの日記"));
     assert!(generated_md.contains("<details>\n<summary>ツイートログ（2件）</summary>"));
     assert!(generated_md.contains("お兄ちゃん、今日は Rust の Twitter 日記機能を仕上げてテストまで通してたみたいだね。"));
+    assert!(generated_md.contains("`[引用/画像1枚]`"));
     assert!(!generated_md.contains("javascript:alert(1)"));
     assert!(!generated_md.contains("pbs.twimg.com"));
 
-    // モック OpenKodo へ送られたプロンプトに「ゆい口調」「過去日記」「十分長い max_tokens」が含まれ、未来日記が除外されていること
+    // モック OpenKodo へ送られたプロンプトに「ゆい口調」「過去日記」「画像URL」「十分長い max_tokens」が含まれ、未来日記が除外されていること
     {
         let reqs = captured_requests.lock().unwrap();
         assert_eq!(reqs.len(), 1);
         assert!(reqs[0]["max_tokens"].as_u64().unwrap_or(0) >= 4096);
         let sys_prompt = reqs[0]["messages"][0]["content"].as_str().unwrap();
-        let user_prompt = reqs[0]["messages"][1]["content"].as_str().unwrap();
+        let user_content = &reqs[0]["messages"][1]["content"];
+        let (user_prompt, image_urls) = match user_content {
+            serde_json::Value::String(s) => (s.clone(), Vec::new()),
+            serde_json::Value::Array(parts) => {
+                let mut text_all = String::new();
+                let mut imgs = Vec::new();
+                for part in parts {
+                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        text_all.push_str(t);
+                    }
+                    if let Some(u) = part
+                        .get("image_url")
+                        .and_then(|v| v.get("url"))
+                        .and_then(|v| v.as_str())
+                    {
+                        imgs.push(u.to_string());
+                    }
+                }
+                (text_all, imgs)
+            }
+            other => panic!("unexpected user content shape: {other:?}"),
+        };
         assert!(sys_prompt.contains("結衣（ゆい）"));
         assert!(sys_prompt.contains("第三者の読者"));
         assert!(sys_prompt.contains("話し言葉"));
@@ -1897,6 +1922,10 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
         assert!(user_prompt.contains("一昨日の夜、お兄ちゃんは仕様を悩んでた。"));
         assert!(user_prompt.contains("Docker移行日記"));
         assert!(!user_prompt.contains("未来のネタバレは参照されないはず。"));
+        assert_eq!(
+            image_urls,
+            vec!["https://pbs.twimg.com/media/should_ignore.jpg".to_string()]
+        );
     }
 
     // 7. 公開ルート検証: /twitter/ には出て、/pagelist.html や /diary/ には混ざらず、/search ではヒットする
@@ -1960,6 +1989,7 @@ fn twitter_diary_title_parser_and_fallback_work() {
         quoted_author: None,
         quoted_text: None,
         quoted_url: None,
+        media_urls: Vec::new(),
         source_browser: None,
         ingested_at: "2026-12-23T12:01:00+09:00".to_string(),
     }];
@@ -2127,6 +2157,7 @@ async fn twitter_generate_queue_respects_concurrency_limit() {
             quoted_author: None,
             quoted_text: None,
             quoted_url: None,
+            media_urls: Vec::new(),
             source_browser: Some("edge".to_string()),
             ingested_at: "2026-12-15T00:00:00+09:00".to_string(),
         });
@@ -2216,6 +2247,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
         quoted_author: None,
         quoted_text: None,
         quoted_url: None,
+        media_urls: Vec::new(),
         source_browser: Some("edge".to_string()),
         ingested_at: "2026-12-23T15:01:00+09:00".to_string(),
     };
@@ -2413,4 +2445,178 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
     .await
     .unwrap_err();
     assert!(err_upstream.contains("upstream overloaded"));
+}
+
+#[tokio::test]
+async fn twitter_multimodal_images_and_text_fallback_work() {
+    use axum::response::IntoResponse;
+
+    let ((app, _guard, _), state) = setup_test_app_with_twitter(
+        true,
+        Some("img-token"),
+        Some("https://api.openkodo.dev/v1"),
+        Some("img-openkodo-key"),
+    );
+
+    let mut cfg = state.twitter_config.get();
+    cfg.handles = vec!["alice_dev".to_string()];
+    state.twitter_config.save(cfg).unwrap();
+
+    // 1. テキストが空でも有効な HTTPS 画像があれば取り込まれ、http:// や不正 URL は弾かれる
+    let payload1 = serde_json::json!({
+        "browser": "edge",
+        "tweets": [
+            {
+                "id": "8101",
+                "handle": "alice_dev",
+                "text": "",
+                "created_at": "2026-12-24T12:00:00+09:00",
+                "media_urls": [
+                    "https://pbs.twimg.com/media/photo_only.jpg?format=jpg&name=small",
+                    "http://insecure.example.com/bad.jpg",
+                    "https://pbs.twimg.com/media/photo_only.jpg?format=jpg&name=small"
+                ]
+            },
+            {
+                "id": "8102",
+                "handle": "alice_dev",
+                "text": "あとで画像付きで再送するテスト",
+                "created_at": "2026-12-24T13:00:00+09:00",
+                "media_urls": []
+            }
+        ]
+    });
+    let (status, _, body1) = send_request(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/_api/twitter/ingest")
+            .header(header::AUTHORIZATION, "Bearer img-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload1.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let json1: serde_json::Value = serde_json::from_str(&body1).unwrap();
+    assert_eq!(json1["accepted"], 2);
+
+    // 2. 既存 ID に対して後から画像 URL 付きで再送すると、duplicates 扱いのまま media_urls だけ補完される
+    let payload2 = serde_json::json!({
+        "browser": "firefox",
+        "tweets": [
+            {
+                "id": "8102",
+                "handle": "alice_dev",
+                "text": "あとで画像付きで再送するテスト",
+                "created_at": "2026-12-24T13:00:00+09:00",
+                "media_urls": ["https://pbs.twimg.com/media/backfilled.png"]
+            }
+        ]
+    });
+    let (status, _, body2) = send_request(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/_api/twitter/ingest")
+            .header(header::AUTHORIZATION, "Bearer img-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload2.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let json2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+    assert_eq!(json2["accepted"], 0);
+    assert_eq!(json2["duplicates"], 1);
+
+    let stored = state.twitter_inbox.snapshot().tweets;
+    assert_eq!(stored.len(), 2);
+    assert_eq!(
+        stored[0].media_urls,
+        vec!["https://pbs.twimg.com/media/photo_only.jpg?format=jpg&name=small"]
+    );
+    assert_eq!(
+        stored[1].media_urls,
+        vec!["https://pbs.twimg.com/media/backfilled.png"]
+    );
+
+    // 3. マルチモーダル配列と、画像 URL が 400 で弾かれた際のテキストのみフォールバックを検証
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let reqs_clone = Arc::clone(&requests);
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let reqs = Arc::clone(&reqs_clone);
+            async move {
+                let is_multimodal = payload["messages"][1]["content"].is_array();
+                reqs.lock().unwrap().push(payload);
+                if is_multimodal {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({
+                            "error": { "code": "invalid_request", "message": "broken image url" }
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": {
+                                    "content": "TITLE: フォールバック成功\n\n画像が読めない時はテキストだけでちゃんと書けたよ。"
+                                }
+                            }]
+                        })),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    let mock_base = format!("http://{mock_addr}/v1");
+
+    let client = reqwest::Client::new();
+    let past = crate::twitter::PastDiaryContext::default();
+    let diary = crate::twitter::request_openkodo_summary(
+        &client,
+        &crate::twitter::OpenKodoSummaryRequest {
+            base_url: &mock_base,
+            api_key: "test-key",
+            model: "deepseek-v4.1-flash-1214",
+            day: "2026-12-24",
+            tweets: &stored,
+            past: &past,
+            extra_prompt: "",
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(diary.title, "フォールバック成功");
+    assert_eq!(diary.body, "画像が読めない時はテキストだけでちゃんと書けたよ。");
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let first_parts = reqs[0]["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(first_parts[0]["type"], "text");
+    assert!(first_parts[0]["text"].as_str().unwrap().contains("（画像のみの投稿）"));
+    assert_eq!(first_parts[1]["type"], "image_url");
+    assert_eq!(
+        first_parts[1]["image_url"]["url"],
+        "https://pbs.twimg.com/media/photo_only.jpg?format=jpg&name=small"
+    );
+    assert_eq!(first_parts[2]["type"], "text");
+    assert_eq!(first_parts[3]["type"], "image_url");
+    assert_eq!(
+        first_parts[3]["image_url"]["url"],
+        "https://pbs.twimg.com/media/backfilled.png"
+    );
+    assert!(reqs[1]["messages"][1]["content"].is_string());
 }
