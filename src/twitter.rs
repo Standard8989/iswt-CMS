@@ -1030,7 +1030,7 @@ pub struct PastDiaryContext {
     pub ungenerated_days: Vec<(String, Vec<String>)>,
 }
 
-fn extract_twitter_diary_prose(markdown: &str) -> String {
+fn extract_twitter_diary_prose_full(markdown: &str) -> String {
     let mut in_diary = false;
     let mut lines = Vec::new();
     for line in markdown.lines() {
@@ -1046,7 +1046,97 @@ fn extract_twitter_diary_prose(markdown: &str) -> String {
             lines.push(line);
         }
     }
-    truncate_chars(&lines.join("\n"), 1000)
+    lines.join("\n").trim().to_string()
+}
+
+fn extract_twitter_diary_prose(markdown: &str) -> String {
+    truncate_chars(&extract_twitter_diary_prose_full(markdown), 1000)
+}
+
+/// 同日の既存日記ファイル (`content/twitter/YYYY-MM-DD.md`) から抜粋した下書き情報。
+/// 取得件数が増えた後の再生成で、既存文章の大枠を壊さず追加分だけ織り込むために使う。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExistingDiaryDraft {
+    pub title: String,
+    pub body: String,
+    pub logged_urls: HashSet<String>,
+    pub logged_ids: HashSet<String>,
+}
+
+impl ExistingDiaryDraft {
+    pub fn contains_tweet(&self, item: &TweetItem) -> bool {
+        self.logged_ids.contains(&item.id) || self.logged_urls.contains(&item.url)
+    }
+}
+
+fn extract_status_id_from_url(url: &str) -> Option<String> {
+    let (_, after_status) = url.split_once("/status/")?;
+    let digits: String = after_status
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+pub fn extract_existing_diary_draft(markdown: &str, day_str: &str) -> Option<ExistingDiaryDraft> {
+    let body = extract_twitter_diary_prose_full(markdown);
+    if body.is_empty() {
+        return None;
+    }
+
+    let raw_heading = extract_title(markdown).unwrap_or_default();
+    let without_day = raw_heading
+        .trim()
+        .strip_prefix(day_str)
+        .unwrap_or(raw_heading.trim())
+        .trim();
+    let title = without_day
+        .trim_matches(|c| matches!(c, '「' | '」' | '『' | '』'))
+        .trim()
+        .to_string();
+
+    let mut logged_urls = HashSet::new();
+    let mut logged_ids = HashSet::new();
+    let mut in_log_section = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed == "## ツイートログ" {
+            in_log_section = true;
+            continue;
+        }
+        if in_log_section && trimmed.starts_with("## ") {
+            break;
+        }
+        if !in_log_section {
+            continue;
+        }
+        let mut rest = trimmed;
+        while let Some(pos) = rest.find("([元ツイート](") {
+            let after_prefix = &rest[pos + "([元ツイート](".len()..];
+            let Some(end_paren) = after_prefix.find(')') else {
+                break;
+            };
+            let url = after_prefix[..end_paren].trim();
+            if !url.is_empty() {
+                logged_urls.insert(url.to_string());
+                if let Some(id) = extract_status_id_from_url(url) {
+                    logged_ids.insert(id);
+                }
+            }
+            rest = &after_prefix[end_paren + 1..];
+        }
+    }
+
+    Some(ExistingDiaryDraft {
+        title,
+        body,
+        logged_urls,
+        logged_ids,
+    })
 }
 
 fn clean_regular_diary_excerpt(markdown: &str) -> String {
@@ -1161,7 +1251,7 @@ pub fn collect_past_diary_context(
     ctx
 }
 
-fn build_openkodo_system_prompt(extra_prompt: &str) -> String {
+fn build_openkodo_system_prompt(extra_prompt: &str, has_existing_draft: bool) -> String {
     let mut system = String::from(
         "あなたは『結衣（ゆい）』という 14 歳の妹として、大好きなお兄ちゃんの日常や過去の出来事をそばで見ながら書いている公開日記『ゆいの観察日記』を綴ります。\n\n\
          いちばん大事なこと（血の通った感情表現と語り口）:\n\
@@ -1184,6 +1274,14 @@ fn build_openkodo_system_prompt(extra_prompt: &str) -> String {
          - 「ツイート」「X の投稿」「AI要約」などのメタ言葉や、書かれていない事実の捏造、仮定・予定（「〜したら困る」等）と既成事実の取り違えはしないでください。\n\
          - 本文出力には Markdown の見出し (`#` や `##`) や前置きコメントは書かないでください。",
     );
+    if has_existing_draft {
+        system.push_str(
+            "\n\n既存記事の追記・更新ルール（重要）:\n\
+             - この対象日にはすでに途中まで書いた『既存タイトル』と『既存本文』があります。文章をゼロから別物に書き直さないでください。\n\
+             - **既存タイトルや前半の書き出し・段落構成・言い回しの大枠をできるだけそのまま活かしつつ**、新しく増えた出来事（`[追加分]`）だけを自然な流れになる位置（主に後半や結び付近）へ馴染ませて追記・微調整してください。\n\
+             - すでに書いた内容を削ったり別人みたいに表現を変えすぎたりせず、最後の締めと追記部分だけが自然に繋がるよう整えてください（最大 1,200 文字程度までなら既存文を活かす方を優先して構いません）。",
+        );
+    }
     if !extra_prompt.trim().is_empty() {
         system.push_str("\n\n追加の指示:\n");
         system.push_str(extra_prompt.trim());
@@ -1191,8 +1289,21 @@ fn build_openkodo_system_prompt(extra_prompt: &str) -> String {
     system
 }
 
-fn build_openkodo_user_header(day: &str, tweets_len: usize, past: &PastDiaryContext) -> String {
-    let mut user = format!("対象日: {day}\n本日のツイート件数: {tweets_len}件\n\n");
+fn build_openkodo_user_header(
+    day: &str,
+    tweets: &[TweetItem],
+    past: &PastDiaryContext,
+    existing_draft: Option<&ExistingDiaryDraft>,
+) -> String {
+    let mut user = if let Some(draft) = existing_draft {
+        let new_count = tweets.iter().filter(|t| !draft.contains_tweet(t)).count();
+        format!(
+            "対象日: {day}\n本日のツイート件数: {}件（うち今回の追加分: {new_count}件）\n\n",
+            tweets.len()
+        )
+    } else {
+        format!("対象日: {day}\n本日のツイート件数: {}件\n\n", tweets.len())
+    };
 
     if !past.twitter_diaries.is_empty()
         || !past.regular_diaries.is_empty()
@@ -1217,13 +1328,38 @@ fn build_openkodo_user_header(day: &str, tweets_len: usize, past: &PastDiaryCont
         user.push('\n');
     }
 
-    user.push_str("【本日のツイートログ（これをもとに外部読者向けの公開観察日記を書く）】\n");
+    if let Some(draft) = existing_draft {
+        let title_label = if draft.title.is_empty() {
+            "（未設定）"
+        } else {
+            draft.title.as_str()
+        };
+        user.push_str(&format!(
+            "【すでに公開済みのこの日の『ゆいの日記』原文（大枠・書き出し・言い回しをできるだけ維持すること）】\n\
+             既存タイトル: {title_label}\n\
+             既存本文:\n\
+             {}\n\n\
+             ※ お願い: 上の『既存タイトル』と『既存本文』の大枠を壊さずにそのまま活かした上で、下の `[追加分]` の出来事だけを違和感なく後半などへ織り交ぜて更新してください。\n\n",
+            draft.body
+        ));
+        user.push_str("【本日のツイートログ（[追加分] を既存日記へ自然に織り込む）】\n");
+    } else {
+        user.push_str("【本日のツイートログ（これをもとに外部読者向けの公開観察日記を書く）】\n");
+    }
+
     user
 }
 
-fn format_single_tweet_prompt_block(item: &TweetItem) -> String {
+fn format_single_tweet_prompt_block(item: &TweetItem, existing_draft: Option<&ExistingDiaryDraft>) -> String {
     let hhmm = format_tweet_hhmm_jst(&item.created_at);
     let mut flags = Vec::new();
+    if let Some(draft) = existing_draft {
+        if draft.contains_tweet(item) {
+            flags.push("既出".to_string());
+        } else {
+            flags.push("追加分".to_string());
+        }
+    }
     if item.is_reply {
         flags.push("reply".to_string());
     }
@@ -1261,13 +1397,14 @@ pub fn build_openkodo_user_content(
     day: &str,
     tweets: &[TweetItem],
     past: &PastDiaryContext,
+    existing_draft: Option<&ExistingDiaryDraft>,
 ) -> (String, serde_json::Value) {
-    let header = build_openkodo_user_header(day, tweets.len(), past);
+    let header = build_openkodo_user_header(day, tweets, past, existing_draft);
     let mut plain_text = header.clone();
     let has_any_images = tweets.iter().any(|t| !t.media_urls.is_empty());
 
     for item in tweets {
-        plain_text.push_str(&format_single_tweet_prompt_block(item));
+        plain_text.push_str(&format_single_tweet_prompt_block(item, existing_draft));
     }
 
     if !has_any_images {
@@ -1278,7 +1415,7 @@ pub fn build_openkodo_user_content(
     let mut text_buf = header;
 
     for item in tweets {
-        text_buf.push_str(&format_single_tweet_prompt_block(item));
+        text_buf.push_str(&format_single_tweet_prompt_block(item, existing_draft));
         if !item.media_urls.is_empty() {
             parts.push(serde_json::json!({ "type": "text", "text": text_buf }));
             text_buf = String::new();
@@ -1305,6 +1442,7 @@ pub struct OpenKodoSummaryRequest<'a> {
     pub tweets: &'a [TweetItem],
     pub past: &'a PastDiaryContext,
     pub extra_prompt: &'a str,
+    pub existing_draft: Option<&'a ExistingDiaryDraft>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1516,9 +1654,13 @@ pub async fn request_openkodo_summary(
     client: &reqwest::Client,
     params: &OpenKodoSummaryRequest<'_>,
 ) -> Result<GeneratedDiary, String> {
-    let system = build_openkodo_system_prompt(params.extra_prompt);
-    let (plain_user_text, user_content) =
-        build_openkodo_user_content(params.day, params.tweets, params.past);
+    let system = build_openkodo_system_prompt(params.extra_prompt, params.existing_draft.is_some());
+    let (plain_user_text, user_content) = build_openkodo_user_content(
+        params.day,
+        params.tweets,
+        params.past,
+        params.existing_draft,
+    );
     let has_images = user_content.is_array();
     let endpoint = format!("{}/chat/completions", params.base_url.trim_end_matches('/'));
     let mut body = serde_json::json!({
@@ -1745,6 +1887,22 @@ async fn summarize_and_write_day_with_permit(
 
     let past_ctx = collect_past_diary_context(&state.content_dir, day_str, &inbox, cfg.cutoff_hour);
 
+    let slug = format!("twitter/{day_str}");
+    let target_path = state.content_dir.join(format!("{slug}.md"));
+    let parsed_existing = fs::read_to_string(&target_path)
+        .ok()
+        .and_then(|md| extract_existing_diary_draft(&md, day_str));
+    let prev_tweet_count = inbox
+        .summarized_days
+        .get(day_str)
+        .map(|info| info.tweet_count);
+    let existing_draft = parsed_existing.as_ref().filter(|draft| {
+        let has_unlogged_tweet = tweets.iter().any(|t| !draft.contains_tweet(t));
+        let count_grew_without_urls =
+            draft.logged_urls.is_empty() && prev_tweet_count.is_some_and(|c| c < tweets.len());
+        has_unlogged_tweet || count_grew_without_urls
+    });
+
     let generated = request_openkodo_summary(
         client,
         &OpenKodoSummaryRequest {
@@ -1755,13 +1913,12 @@ async fn summarize_and_write_day_with_permit(
             tweets: &tweets,
             past: &past_ctx,
             extra_prompt: &cfg.extra_prompt,
+            existing_draft,
         },
     )
     .await?;
 
     let markdown = format_twitter_diary_markdown(day, cfg.cutoff_hour, &tweets, &generated);
-    let slug = format!("twitter/{day_str}");
-    let target_path = state.content_dir.join(format!("{slug}.md"));
     write_atomic(&target_path, markdown.as_bytes())
         .map_err(|e| format!("記事ファイルの保存に失敗しました: {e}"))?;
 

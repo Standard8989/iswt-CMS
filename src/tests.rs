@@ -2371,6 +2371,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             tweets: &tweets,
             past: &past,
             extra_prompt: "",
+            existing_draft: None,
         },
     )
     .await
@@ -2390,6 +2391,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             tweets: &tweets,
             past: &past,
             extra_prompt: "",
+            existing_draft: None,
         },
     )
     .await
@@ -2421,6 +2423,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             tweets: &tweets,
             past: &past,
             extra_prompt: "",
+            existing_draft: None,
         },
     )
     .await
@@ -2440,6 +2443,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             tweets: &tweets,
             past: &past,
             extra_prompt: "",
+            existing_draft: None,
         },
     )
     .await
@@ -2595,6 +2599,7 @@ async fn twitter_multimodal_images_and_text_fallback_work() {
             tweets: &stored,
             past: &past,
             extra_prompt: "",
+            existing_draft: None,
         },
     )
     .await
@@ -2619,4 +2624,136 @@ async fn twitter_multimodal_images_and_text_fallback_work() {
         "https://pbs.twimg.com/media/backfilled.png"
     );
     assert!(reqs[1]["messages"][1]["content"].is_string());
+}
+
+#[tokio::test]
+async fn twitter_incremental_regeneration_preserves_existing_draft_when_tweets_grow() {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let reqs_clone = Arc::clone(&requests);
+
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let reqs = Arc::clone(&reqs_clone);
+            async move {
+                let n = {
+                    let mut g = reqs.lock().unwrap();
+                    g.push(payload);
+                    g.len()
+                };
+                let content = match n {
+                    1 => "TITLE: 朝からプリン作り\n\n朝からバケツプリンを作ろうとしてて微笑ましかったよ。",
+                    2 => "TITLE: 朝からプリン作り\n\n朝からバケツプリンを作ろうとしてて微笑ましかったよ。\n\n夜は夜でラーメン大盛りまで食べてご機嫌だったみたい。",
+                    _ => "TITLE: 一新タイトル\n\n同件数でのやり直し時は新しく書き直すよ。",
+                };
+                axum::Json(serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "content": content }
+                    }]
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    let mock_base = format!("http://{mock_addr}/v1");
+
+    let ((_app, _guard, content_dir), state) = setup_test_app_with_twitter(
+        true,
+        Some("inc-token"),
+        Some(&mock_base),
+        Some("inc-key"),
+    );
+
+    let client = reqwest::Client::new();
+
+    // 1. 締切前に 1 件だけで初回生成（まだ既存記事は無い）
+    state
+        .twitter_inbox
+        .ingest_items(vec![crate::twitter::TweetItem {
+            id: "9501".to_string(),
+            handle: "alice_dev".to_string(),
+            text: "朝からバケツプリン作ってる".to_string(),
+            created_at: "2026-12-28T10:00:00+09:00".to_string(),
+            url: "https://x.com/alice_dev/status/9501".to_string(),
+            is_reply: false,
+            is_retweet: false,
+            is_quote: false,
+            quoted_author: None,
+            quoted_text: None,
+            quoted_url: None,
+            media_urls: Vec::new(),
+            source_browser: Some("edge".to_string()),
+            ingested_at: "2026-12-28T10:01:00+09:00".to_string(),
+        }])
+        .unwrap();
+
+    let first_info = crate::twitter::summarize_and_write_day(&state, &client, "2026-12-28")
+        .await
+        .unwrap();
+    assert_eq!(first_info.tweet_count, 1);
+
+    // 2. その後ツイートが追加されて取得数更新 (1 -> 2) した状態で再生成すると、
+    //    元の記事タイトル・本文が「既存の下書き」として渡され、新着だけが [追加分] 扱いになること
+    state
+        .twitter_inbox
+        .ingest_items(vec![crate::twitter::TweetItem {
+            id: "9502".to_string(),
+            handle: "alice_dev".to_string(),
+            text: "夜はラーメン大盛り食べた".to_string(),
+            created_at: "2026-12-28T23:30:00+09:00".to_string(),
+            url: "https://x.com/alice_dev/status/9502".to_string(),
+            is_reply: false,
+            is_retweet: false,
+            is_quote: false,
+            quoted_author: None,
+            quoted_text: None,
+            quoted_url: None,
+            media_urls: Vec::new(),
+            source_browser: Some("firefox".to_string()),
+            ingested_at: "2026-12-28T23:31:00+09:00".to_string(),
+        }])
+        .unwrap();
+
+    let second_info = crate::twitter::summarize_and_write_day(&state, &client, "2026-12-28")
+        .await
+        .unwrap();
+    assert_eq!(second_info.tweet_count, 2);
+
+    let updated_md = fs::read_to_string(content_dir.join("twitter/2026-12-28.md")).unwrap();
+    assert!(updated_md.contains("夜は夜でラーメン大盛りまで食べてご機嫌だったみたい。"));
+    assert!(updated_md.contains("https://x.com/alice_dev/status/9502"));
+
+    // 3. 取得件数が変わらないまま手動再生成した場合は既存下書き縛りを外して新規生成できること
+    let third_info = crate::twitter::summarize_and_write_day(&state, &client, "2026-12-28")
+        .await
+        .unwrap();
+    assert_eq!(third_info.tweet_count, 2);
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+
+    let sys1 = reqs[0]["messages"][0]["content"].as_str().unwrap();
+    let usr1 = reqs[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(!sys1.contains("既存記事の追記・更新ルール"));
+    assert!(!usr1.contains("既存タイトル:"));
+
+    let sys2 = reqs[1]["messages"][0]["content"].as_str().unwrap();
+    let usr2 = reqs[1]["messages"][1]["content"].as_str().unwrap();
+    assert!(sys2.contains("既存記事の追記・更新ルール"));
+    assert!(usr2.contains("既存タイトル: 朝からプリン作り"));
+    assert!(usr2.contains("朝からバケツプリンを作ろうとしてて微笑ましかったよ。"));
+    assert!(usr2.contains("うち今回の追加分: 1件"));
+    assert!(usr2.contains("[10:00] @alice_dev [既出]"));
+    assert!(usr2.contains("[23:30] @alice_dev [追加分]"));
+
+    let sys3 = reqs[2]["messages"][0]["content"].as_str().unwrap();
+    let usr3 = reqs[2]["messages"][1]["content"].as_str().unwrap();
+    assert!(!sys3.contains("既存記事の追記・更新ルール"));
+    assert!(!usr3.contains("既存タイトル:"));
 }
