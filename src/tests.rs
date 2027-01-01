@@ -2393,6 +2393,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             extra_prompt: "",
             existing_draft: None,
             memory: "",
+            existing_tags: "",
         },
     )
     .await
@@ -2414,6 +2415,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             extra_prompt: "",
             existing_draft: None,
             memory: "",
+            existing_tags: "",
         },
     )
     .await
@@ -2447,6 +2449,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             extra_prompt: "",
             existing_draft: None,
             memory: "",
+            existing_tags: "",
         },
     )
     .await
@@ -2468,6 +2471,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             extra_prompt: "",
             existing_draft: None,
             memory: "",
+            existing_tags: "",
         },
     )
     .await
@@ -2625,6 +2629,7 @@ async fn twitter_multimodal_images_and_text_fallback_work() {
             extra_prompt: "",
             existing_draft: None,
             memory: "",
+            existing_tags: "",
         },
     )
     .await
@@ -4251,5 +4256,19 @@ async fn twitter_tags_search_isolation_ai_tags_backfill_and_memory_work() {
             .unwrap()
             .iter()
             .any(|u| u.contains("ゆいが覚えているお兄ちゃんについてのメモ") && u.contains("ラーメンが好き"))
+    );
+    assert!(
+        seen_users
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.contains("既存タグ一覧") && u.contains("ラーメン(1)"))
+    );
+    assert!(
+        seen_users
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.contains("既存の Twitter 日記タグ一覧") && u.contains("ラーメン(2)"))
     );
 }

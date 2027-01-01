@@ -446,9 +446,10 @@ pub fn sanitize_ai_tags(raw: &str) -> Vec<String> {
     out
 }
 
-/// ツイートログ本文に含まれる `@handle` を補助抽出して、既存タグに AI タグがあるか判定する。
-pub fn diary_needs_ai_tags(markdown: &str, configured_handles: &[String]) -> bool {
-    let tags = extract_tags_from_markdown(markdown);
+fn extract_ignored_tag_keys_from_markdown(
+    markdown: &str,
+    configured_handles: &[String],
+) -> HashSet<String> {
     let mut ignore: HashSet<String> = configured_handles
         .iter()
         .map(|h| h.to_ascii_lowercase())
@@ -465,7 +466,83 @@ pub fn diary_needs_ai_tags(markdown: &str, configured_handles: &[String]) -> boo
             }
         }
     }
+    ignore
+}
+
+/// ツイートログ本文に含まれる `@handle` を補助抽出して、既存タグに AI タグがあるか判定する。
+pub fn diary_needs_ai_tags(markdown: &str, configured_handles: &[String]) -> bool {
+    let tags = extract_tags_from_markdown(markdown);
+    let ignore = extract_ignored_tag_keys_from_markdown(markdown, configured_handles);
     !tags.iter().any(|t| !ignore.contains(&t.to_lowercase()))
+}
+
+const MAX_EXISTING_TAGS_PROMPT: usize = 80;
+
+fn collect_twitter_tag_counts_map(
+    content_dir: &Path,
+    configured_handles: &[String],
+) -> HashMap<String, (String, usize)> {
+    let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+    let twitter_dir = content_dir.join("twitter");
+    let Ok(entries) = fs::read_dir(&twitter_dir) else {
+        return counts;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_valid_diary_date(stem) {
+            continue;
+        }
+        let Ok(md) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let ignore = extract_ignored_tag_keys_from_markdown(&md, configured_handles);
+        for tag in extract_tags_from_markdown(&md) {
+            let key = tag.to_lowercase();
+            if ignore.contains(&key) {
+                continue;
+            }
+            counts
+                .entry(key)
+                .and_modify(|(_, c)| *c += 1)
+                .or_insert_with(|| (tag, 1));
+        }
+    }
+    counts
+}
+
+fn format_existing_tags_prompt_list(counts: &HashMap<String, (String, usize)>) -> String {
+    if counts.is_empty() {
+        return String::new();
+    }
+    let mut list: Vec<(&str, usize)> = counts
+        .values()
+        .map(|(name, cnt)| (name.as_str(), *cnt))
+        .collect();
+    list.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    list.into_iter()
+        .take(MAX_EXISTING_TAGS_PROMPT)
+        .map(|(name, cnt)| format!("{name}({cnt})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn record_tags_into_counts(counts: &mut HashMap<String, (String, usize)>, tags: &[String]) {
+    for tag in tags {
+        let key = tag.to_lowercase();
+        counts
+            .entry(key)
+            .and_modify(|(_, c)| *c += 1)
+            .or_insert_with(|| (tag.clone(), 1));
+    }
 }
 
 /// 既存 Twitter 日記の `<!-- tags: ... -->` 行へ AI タグをマージする（本文・ログは触らない）。
@@ -479,7 +556,36 @@ pub fn merge_tags_into_diary_markdown(markdown: &str, new_tags: &[String]) -> St
             merged.push(t.clone());
         }
     }
-    let tag_line = format_tags_comment(&merged);
+    write_tags_line_to_markdown(markdown, &merged)
+}
+
+/// 既存 Twitter 日記の AI タグ部分を新しいタグ一覧で丸ごと置き換える（`twitter-diary` とハンドルは維持）。
+pub fn replace_ai_tags_in_diary_markdown(
+    markdown: &str,
+    configured_handles: &[String],
+    new_tags: &[String],
+) -> String {
+    let ignore = extract_ignored_tag_keys_from_markdown(markdown, configured_handles);
+    let mut merged = vec!["twitter-diary".to_string()];
+    for tag in extract_tags_from_markdown(markdown) {
+        let key = tag.to_lowercase();
+        if key != "twitter-diary"
+            && ignore.contains(&key)
+            && !merged.iter().any(|e| e.eq_ignore_ascii_case(&tag))
+        {
+            merged.push(tag);
+        }
+    }
+    for t in new_tags {
+        if !merged.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+            merged.push(t.clone());
+        }
+    }
+    write_tags_line_to_markdown(markdown, &merged)
+}
+
+fn write_tags_line_to_markdown(markdown: &str, merged: &[String]) -> String {
+    let tag_line = format_tags_comment(merged);
 
     let normalized = markdown.replace("\r\n", "\n");
     let mut replaced = false;
@@ -1525,7 +1631,7 @@ fn build_openkodo_system_prompt(extra_prompt: &str, has_existing_draft: bool) ->
          - 書き出しの挨拶や決め台詞を毎日同じフレーズに固定せず、その日の出来事や気分に合う自然な入り方で始めてください。\n\n\
          読みやすさと構成:\n\
          - **1 行目**に必ず `TITLE: ` に続けて、読者が思わず中身を開きたくなる感情のこもった短いタイトル（**8〜20 文字程度**、カギ括弧 `「」` 不要、例: `TITLE: バケツプリンと深夜の実装`）を書いてください。\n\
-         - **2 行目**に必ず `TAGS: ` に続けて、その日の出来事・話題を表す自然な日本語の短いタグを **3〜4 個** カンマ区切りで書いてください（`#` 不要・`twitter-diary` やアカウント名は入れない、例: `TAGS: 大学生活, Rust, 料理, 夜更かし`）。\n\
+         - **2 行目**に必ず `TAGS: ` に続けて、その日の出来事・話題を表す自然な日本語の短いタグを **3〜4 個** カンマ区切りで書いてください（`#` 不要・`twitter-diary` やアカウント名は入れない、例: `TAGS: 大学生活, Rust, 料理, 夜更かし`）。既存のタグ一覧が渡されている場合は、**表記ゆれさせず既存タグをそのまま再利用することを強く優先**し、どうしても当てはまらない新しい話題だけ新規タグを作ってください（1 記事きりの細かい造語タグを増やさないこと）。\n\
          - **3 行目**に `MEMORY_UPDATE: ` に続けて、今後の日記や返信で覚えておくべき「お兄ちゃんについての新しい恒久的な事実（趣味・よく遊ぶゲーム・食の好み・口癖・大学や生活リズム・よく出てくる人や話題など）」があれば **1〜2 個の短い箇条書き（なければ `なし`）** で書いてください。天気やその日限りの出来事、すでにメモにある内容は書かないでください。\n\
          - **4 行目**は空行にし、**5 行目以降**に本文を **500〜1,000文字程度（3〜5 段落）** で書いてください。\n\
          - 時刻表みたいに順番になぞる作業報告はやめて、その日いちばん心が動いた流れを 2〜3 個選んで会話みたいに自然に繋いでください（意味の薄い一言だけの投稿は無理に拾わなくて OK）。\n\
@@ -1555,6 +1661,7 @@ fn build_openkodo_user_header(
     past: &PastDiaryContext,
     existing_draft: Option<&ExistingDiaryDraft>,
     memory: &str,
+    existing_tags: &str,
 ) -> String {
     let mut user = if let Some(draft) = existing_draft {
         let new_count = tweets.iter().filter(|t| !draft.contains_tweet(t)).count();
@@ -1565,6 +1672,12 @@ fn build_openkodo_user_header(
     } else {
         format!("対象日: {day}\n本日のツイート件数: {}件\n\n", tweets.len())
     };
+
+    if !existing_tags.trim().is_empty() {
+        user.push_str(&format!(
+            "【既存の Twitter 日記タグ一覧（表記ゆれ防止のため、近い話題があれば必ずここから再利用すること）】\n{existing_tags}\n\n"
+        ));
+    }
 
     if !memory.trim().is_empty() {
         user.push_str(&format!(
@@ -1669,8 +1782,9 @@ pub fn build_openkodo_user_content(
     past: &PastDiaryContext,
     existing_draft: Option<&ExistingDiaryDraft>,
     memory: &str,
+    existing_tags: &str,
 ) -> (String, serde_json::Value) {
-    let header = build_openkodo_user_header(day, tweets, past, existing_draft, memory);
+    let header = build_openkodo_user_header(day, tweets, past, existing_draft, memory, existing_tags);
     let mut plain_text = header.clone();
     let has_any_images = tweets.iter().any(|t| !t.media_urls.is_empty());
 
@@ -1715,6 +1829,7 @@ pub struct OpenKodoSummaryRequest<'a> {
     pub extra_prompt: &'a str,
     pub existing_draft: Option<&'a ExistingDiaryDraft>,
     pub memory: &'a str,
+    pub existing_tags: &'a str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1992,6 +2107,7 @@ pub async fn request_openkodo_summary(
         params.past,
         params.existing_draft,
         params.memory,
+        params.existing_tags,
     );
     let has_images = user_content.is_array();
     let endpoint = format!("{}/chat/completions", params.base_url.trim_end_matches('/'));
@@ -2241,6 +2357,8 @@ async fn summarize_and_write_day_with_permit(
     });
 
     let memory_text = state.twitter_memory.get().content;
+    let existing_tag_counts = collect_twitter_tag_counts_map(&state.content_dir, &cfg.handles);
+    let existing_tags_text = format_existing_tags_prompt_list(&existing_tag_counts);
     let generated = request_openkodo_summary(
         client,
         &OpenKodoSummaryRequest {
@@ -2253,6 +2371,7 @@ async fn summarize_and_write_day_with_permit(
             extra_prompt: &cfg.extra_prompt,
             existing_draft,
             memory: &memory_text,
+            existing_tags: &existing_tags_text,
         },
     )
     .await?;
@@ -2882,9 +3001,10 @@ pub async fn post_cancel_all_twitter_jobs(
     Redirect::to(&format!("/_admin/twitter?cancelled={cleared}")).into_response()
 }
 
-fn collect_twitter_diary_files_missing_tags(
+fn collect_twitter_diary_files_for_tagging(
     content_dir: &Path,
     configured_handles: &[String],
+    include_already_tagged: bool,
 ) -> Vec<PathBuf> {
     let twitter_dir = content_dir.join("twitter");
     let Ok(entries) = fs::read_dir(&twitter_dir) else {
@@ -2902,7 +3022,9 @@ fn collect_twitter_diary_files_missing_tags(
         if !is_valid_diary_date(stem) {
             continue;
         }
-        if let Ok(md) = fs::read_to_string(&path)
+        if include_already_tagged {
+            files.push(path);
+        } else if let Ok(md) = fs::read_to_string(&path)
             && diary_needs_ai_tags(&md, configured_handles)
         {
             files.push(path);
@@ -2912,6 +3034,13 @@ fn collect_twitter_diary_files_missing_tags(
     files
 }
 
+fn collect_twitter_diary_files_missing_tags(
+    content_dir: &Path,
+    configured_handles: &[String],
+) -> Vec<PathBuf> {
+    collect_twitter_diary_files_for_tagging(content_dir, configured_handles, false)
+}
+
 async fn request_openkodo_tags_for_diary(
     client: &reqwest::Client,
     base_url: &str,
@@ -2919,6 +3048,7 @@ async fn request_openkodo_tags_for_diary(
     model: &str,
     title: &str,
     prose: &str,
+    existing_tags_text: &str,
 ) -> Result<Vec<String>, String> {
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let system = "あなたは日記のタグ付け担当です。\n\
@@ -2926,8 +3056,17 @@ async fn request_openkodo_tags_for_diary(
         ルール:\n\
         - 1 行で `TAGS: タグ1, タグ2, タグ3` の形式だけ出力する\n\
         - `#` や `twitter-diary`、アカウント名、括弧は入れない\n\
-        - 抽象的すぎる「日記」「雑談」より、具体的な話題（ゲーム名・技術名・料理・大学生活・イベント等）を優先する";
-    let user = format!("タイトル: {title}\n本文:\n{}", truncate_chars(prose, 1200));
+        - **既存タグ一覧がある場合は、同じ・近い話題に既存タグをそのまま再利用することを強く優先** し、表記ゆれや 1 記事きりの細かい造語タグを増やさない\n\
+        - 既存タグで当てはまらない新しい話題だけ新規タグを作ってよい（抽象的すぎる「日記」「雑談」は避け、ゲーム名・技術名・料理・大学生活・イベント等の少し広めで再利用しやすい言葉にする）";
+    let existing_section = if existing_tags_text.trim().is_empty() {
+        String::new()
+    } else {
+        format!("既存タグ一覧（件数順・再利用を最優先）:\n{existing_tags_text}\n\n")
+    };
+    let user = format!(
+        "{existing_section}タイトル: {title}\n本文:\n{}",
+        truncate_chars(prose, 1200)
+    );
     let payload = serde_json::json!({
         "model": model,
         "messages": [
@@ -2981,11 +3120,18 @@ async fn request_openkodo_tags_for_diary(
     Ok(tags)
 }
 
-/// `POST /_admin/twitter/backfill-tags` — AI タグ未付与の過去 Twitter 日記すべてに 3〜4 個のタグを補完する。
+#[derive(Deserialize)]
+pub struct BackfillTagsForm {
+    csrf_token: String,
+    #[serde(default)]
+    force: Option<String>,
+}
+
+/// `POST /_admin/twitter/backfill-tags` — 過去 Twitter 日記に既存タグを再利用しながら 3〜4 個の AI タグを補完・統一付与する。
 pub async fn post_backfill_twitter_tags(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
-    axum::extract::Form(form): axum::extract::Form<CancelAllJobsForm>,
+    axum::extract::Form(form): axum::extract::Form<BackfillTagsForm>,
 ) -> Response {
     let session = match require_admin(&state, &cookies) {
         Ok(s) => s,
@@ -3011,8 +3157,9 @@ pub async fn post_backfill_twitter_tags(
         );
     }
 
+    let force = form.force.is_some();
     let cfg = state.twitter_config.get();
-    let targets = collect_twitter_diary_files_missing_tags(&state.content_dir, &cfg.handles);
+    let targets = collect_twitter_diary_files_for_tagging(&state.content_dir, &cfg.handles, force);
     if targets.is_empty() {
         return Redirect::to("/_admin/twitter?tags_queued=0").into_response();
     }
@@ -3030,6 +3177,7 @@ pub async fn post_backfill_twitter_tags(
     let count = targets.len();
     let mut cancel_rx = state.twitter_jobs.subscribe_cancel();
     let task_state = Arc::clone(&state);
+    let configured_handles = cfg.handles.clone();
     tokio::spawn(async move {
         let _guard = JobActiveGuard {
             state: Arc::clone(&task_state),
@@ -3042,6 +3190,12 @@ pub async fn post_backfill_twitter_tags(
         let model = task_state.twitter_config.get().openkodo_model;
         let base_url = task_state.twitter_env.openkodo_base_url.clone();
         let client = task_state.twitter_jobs.client().clone();
+        // 全件再タグ付け時は空から語彙を育て、未付与補完時は既存タグを土台にして表記ゆれを抑える
+        let mut running_counts = if force {
+            HashMap::new()
+        } else {
+            collect_twitter_tag_counts_map(&task_state.content_dir, &configured_handles)
+        };
 
         for path in targets {
             if task_state.twitter_jobs.current_epoch() != epoch {
@@ -3056,6 +3210,7 @@ pub async fn post_backfill_twitter_tags(
                 continue;
             }
 
+            let existing_tags_text = format_existing_tags_prompt_list(&running_counts);
             let _permit = tokio::select! {
                 _ = cancel_rx.changed() => break,
                 res = task_state.twitter_jobs.semaphore.acquire() => match res {
@@ -3065,11 +3220,16 @@ pub async fn post_backfill_twitter_tags(
             };
             let res = tokio::select! {
                 _ = cancel_rx.changed() => break,
-                r = request_openkodo_tags_for_diary(&client, &base_url, api_key, &model, &title, &prose) => r,
+                r = request_openkodo_tags_for_diary(&client, &base_url, api_key, &model, &title, &prose, &existing_tags_text) => r,
             };
             match res {
                 Ok(tags) => {
-                    let updated = merge_tags_into_diary_markdown(&md, &tags);
+                    record_tags_into_counts(&mut running_counts, &tags);
+                    let updated = if force {
+                        replace_ai_tags_in_diary_markdown(&md, &configured_handles, &tags)
+                    } else {
+                        merge_tags_into_diary_markdown(&md, &tags)
+                    };
                     if let Err(err) = write_atomic(&path, updated.as_bytes()) {
                         eprintln!("[twitter-diary] tag backfill write failed {:?}: {err}", path);
                     }
@@ -3407,6 +3567,8 @@ fn render_twitter_admin_page(
         (Some(ts), None) => format!("最終更新: {}", escape_html(ts)),
         _ => "まだ未作成です（「既存の日記から初期メモリを生成」を押すと作成できます）".to_string(),
     };
+    let total_diary_count =
+        collect_twitter_diary_files_for_tagging(&state.content_dir, &cfg.handles, true).len();
     body.push_str(&format!(
         "<h3>ゆいの共有メモリ（非公開・日記＆自動返信で参照）</h3>\n\
          <form class=\"cms-form\" method=\"post\" action=\"/_admin/twitter/memory\">\n\
@@ -3423,14 +3585,16 @@ fn render_twitter_admin_page(
          <h3>過去日記の AI タグ補完</h3>\n\
          <form class=\"cms-form\" method=\"post\" action=\"/_admin/twitter/backfill-tags\">\n\
          <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
-         <p>AI タグ未付与の過去 Twitter 日記: <strong>{tagless_count}</strong> 件 \
-         <button type=\"submit\"{}>未付与分をすべてタグ付け（テキストのみ・軽量）</button></p>\n\
+         <p>AI タグ未付与の過去 Twitter 日記: <strong>{tagless_count}</strong> / 全 {total_diary_count} 件</p>\n\
+         <p><label class=\"check-label\"><input type=\"checkbox\" name=\"force\" value=\"1\"> 既にある AI タグも既存語彙なしで統一して付け直す（全件再タグ付け）</label></p>\n\
+         <p><button type=\"submit\"{}>タグ付けを実行（テキストのみ・軽量）</button><br>\n\
+         <small>※ 1 件ずつ処理するたびに既存タグ一覧（件数順・上位 {MAX_EXISTING_TAGS_PROMPT} 個）を参照して再利用を優先するため、1 記事きりの重複タグが増えにくくなります。</small></p>\n\
          </form>\n",
         escape_html(&session.csrf_token),
         escape_html(&memory.content),
         escape_html(&session.csrf_token),
         escape_html(&session.csrf_token),
-        if tagless_count == 0 { " disabled" } else { "" },
+        if total_diary_count == 0 { " disabled" } else { "" },
     ));
 
     body.push_str(&format!(
