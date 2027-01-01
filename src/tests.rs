@@ -20,7 +20,11 @@ use crate::{
     auth::{AuthState, hash_password, verify_password},
     blog::{eval_query, extract_tags_from_markdown, parse_search_query, parse_tags, url_encode},
     build_app,
-    comments::{CommentsState, SmtpNotifyConfig, SmtpTlsMode, sanitize_header_line, send_comment_notification_email},
+    comments::{
+        CommentsState, SmtpNotifyConfig, SmtpTlsMode, compute_tripcode, format_author_plain,
+        hash_trip_key, parse_comment_author_and_trip, sanitize_header_line,
+        send_comment_notification_email,
+    },
     content::{PageSummary, is_valid_diary_date, normalize_slug, normalize_writable_slug},
     counter::{CounterState, base64_encode, render_counter_svg},
     render::{WidgetContext, app_version_label, render_markdown, render_markdown_with_widgets},
@@ -3210,5 +3214,314 @@ async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
     assert_eq!(
         hdrs.get(header::LOCATION).unwrap(),
         "/about.html?comment_err=rate#comment-form"
+    );
+}
+
+#[tokio::test]
+async fn comments_tripcode_anti_spoof_and_admin_cap_work() {
+    // 1. パース・決定性・なりすまし防止・管理者キャップの単体テスト
+    let t1 = compute_tripcode("mysecret");
+    let t2 = compute_tripcode("mysecret");
+    let t3 = compute_tripcode("otherkey");
+    assert_eq!(t1, t2);
+    assert_ne!(t1, t3);
+    assert_eq!(t1.len(), 10);
+    assert!(
+        t1.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'/')
+    );
+
+    let spoofed = parse_comment_author_and_trip("偽物★管理者◆abc123", None);
+    assert_eq!(spoofed.name, "偽物☆管理者◇abc123");
+    assert_eq!(spoofed.trip, None);
+    assert!(!spoofed.is_admin_cap);
+
+    let empty_key = parse_comment_author_and_trip("名無し候補#   ", None);
+    assert_eq!(empty_key.name, "名無し候補");
+    assert_eq!(empty_key.trip, None);
+    assert!(!empty_key.is_admin_cap);
+
+    let empty_name = parse_comment_author_and_trip("#mysecret", None);
+    assert_eq!(empty_name.name, "名無し");
+    assert_eq!(empty_name.trip.as_deref(), Some(t1.as_str()));
+    assert!(!empty_name.is_admin_cap);
+
+    let multi_hash = parse_comment_author_and_trip("読者#a#b", None);
+    assert_eq!(multi_hash.name, "読者");
+    assert_eq!(multi_hash.trip.as_deref(), Some(compute_tripcode("a#b").as_str()));
+
+    let admin_key = "super-admin-trip-secret-key-2026";
+    let admin_hash = hash_trip_key(admin_key);
+    let cap = parse_comment_author_and_trip(&format!("standard#{admin_key}"), Some(&admin_hash));
+    assert_eq!(cap.name, "standard");
+    assert_eq!(cap.trip, None);
+    assert!(cap.is_admin_cap);
+    assert_eq!(format_author_plain(&cap.name, cap.trip.as_deref(), cap.is_admin_cap), "standard ★管理者");
+    assert_eq!(
+        format_author_plain("読者", Some(t1.as_str()), false),
+        format!("読者 ◆{t1}")
+    );
+
+    // 2. HTTP テスト（モック OpenKodo でスパム判定入力とゆい自動返信プロンプトも検証）
+    let ai_users = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let ai_users_clone = Arc::clone(&ai_users);
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let users = Arc::clone(&ai_users_clone);
+            async move {
+                let sys = payload["messages"][0]["content"].as_str().unwrap_or("").to_string();
+                let usr = payload["messages"][1]["content"].as_str().unwrap_or("").to_string();
+                users.lock().unwrap().push(usr.clone());
+                if sys.contains("スパム判定器") {
+                    let is_spam = usr.contains("casino-bonus.example");
+                    axum::Json(serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": serde_json::json!({ "is_spam": is_spam, "reason": "spam" }).to_string()
+                            }
+                        }]
+                    }))
+                } else {
+                    axum::Json(serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": "お兄ちゃん本人がコメントしに来るとか、べ、別に嬉しくなんかないんだからね！"
+                            }
+                        }]
+                    }))
+                }
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+    let mock_base = format!("http://{mock_addr}/v1");
+
+    let ((app, guard, content_dir), state) = setup_test_app_with_twitter(
+        true,
+        Some("trip-token"),
+        Some(&mock_base),
+        Some("trip-openkodo-key"),
+    );
+    fs::create_dir_all(content_dir.join("twitter")).unwrap();
+    fs::write(
+        content_dir.join("twitter/2026-12-29.md"),
+        "# 2026-12-29「トリップの日」\n<!-- tags: twitter-diary -->\n\n## ゆいの日記\n\n今日はトリップ機能を試してたみたいだよ。\n\n## ツイートログ\n\n- ダミー\n",
+    )
+    .unwrap();
+
+    // 未ログイン・CSRF 不正は管理者トリップ保存を拒否する
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/comments/trip",
+        None,
+        &[("csrf_token", "bad"), ("admin_trip_key", admin_key)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/_admin/login");
+
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+    let (status, _, _) = send_form_post(
+        &app,
+        "/_admin/comments/trip",
+        Some(&cookie),
+        &[("csrf_token", "wrong-csrf"), ("admin_trip_key", admin_key)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 正常保存すると SHA-256 ハッシュのみが data/comments.json に保存される（生キーは残らない）
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/comments/trip",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("admin_trip_key", admin_key)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        "/_admin/comments?trip_saved=1"
+    );
+    let comments_json_path = guard.path().join("data/comments.json");
+    let raw_json_after_save = fs::read_to_string(&comments_json_path).unwrap();
+    assert!(raw_json_after_save.contains(&admin_hash));
+    assert!(!raw_json_after_save.contains(admin_key));
+
+    // 一般読者のトリップ付きコメント（生キーは JSON・HTML・data-author・AI 入力のどれにも漏れない）
+    let (status, _, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "198.51.100.10",
+        &[("slug", "about"), ("author", "読者#mysecret"), ("body", "テスト本文")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(
+        ai_users
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.contains(&format!("読者 ◆{t1}")) && !u.contains("mysecret"))
+    );
+
+    // なりすまし記号付きコメント（# なし）
+    let (status, _, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "198.51.100.11",
+        &[
+            ("slug", "about"),
+            ("author", "偽物★管理者◆abc123"),
+            ("body", "なりすましテスト"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // 同一 IP のレート制限を使い切ってから、未ログインのまま管理者トリップで投稿 → スパム判定もレート制限もバイパス
+    for i in 0..8 {
+        let (st, hdrs, _) = send_comment_post_with_ip(
+            &app,
+            None,
+            "198.51.100.55",
+            &[("slug", "about"), ("author", "一般"), ("body", &format!("spam-fill {i}"))],
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/about.html?comment=ok#comments");
+    }
+    let (st, hdrs, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "198.51.100.55",
+        &[("slug", "about"), ("author", "一般"), ("body", "blocked")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/about.html?comment_err=rate#comment-form");
+
+    let ai_calls_before_admin = ai_users.lock().unwrap().len();
+    let (st, hdrs, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "198.51.100.55",
+        &[
+            ("slug", "about"),
+            ("author", &format!("standard#{admin_key}")),
+            ("body", "管理人の確認投稿 https://casino-bonus.example"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/about.html?comment=ok#comments");
+    assert_eq!(ai_users.lock().unwrap().len(), ai_calls_before_admin);
+
+    let about_comments = state.comments.list_for_slug("about");
+    let admin_comment = about_comments.last().unwrap();
+    assert!(admin_comment.is_admin_cap);
+    assert_eq!(admin_comment.trip, None);
+    let admin_comment_id = admin_comment.id;
+
+    // 管理者キャップコメントへの返信は `>>#ID standard ★管理者` と表示される
+    let (st, _, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "198.51.100.56",
+        &[
+            ("slug", "about"),
+            ("parent_id", &admin_comment_id.to_string()),
+            ("author", "返信者"),
+            ("body", "おつかれさま"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+
+    let (status, about_html) = send_get(&app, "/about.html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(about_html.contains(&format!("<span class=\"comment-trip\">◆{t1}</span>")));
+    assert!(about_html.contains("<span class=\"comment-cap\">★管理者</span>"));
+    assert!(about_html.contains("偽物☆管理者◇abc123"));
+    assert!(about_html.contains(&format!("&gt;&gt;#{admin_comment_id} standard ★管理者")));
+    assert!(!about_html.contains("mysecret"));
+    assert!(!about_html.contains(admin_key));
+    assert!(!about_html.contains("data-author=\"読者#"));
+    assert!(!about_html.contains("data-author=\"standard#"));
+
+    // Twitter 日記で管理者トリップ投稿すると、ゆいの自動返信プロンプトに「お兄ちゃん本人！」が渡り生キーは渡らない
+    let (st, hdrs, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "198.51.100.57",
+        &[
+            ("slug", "twitter/2026-12-29"),
+            ("author", &format!("お兄ちゃん#{admin_key}")),
+            ("body", "どうだった？"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(
+        hdrs.get(header::LOCATION).unwrap(),
+        "/twitter/2026-12-29.html?comment=ok_ai#comments"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if state.comments.list_for_slug("twitter/2026-12-29").len() >= 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for yui auto-reply");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        ai_users
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.contains("お兄ちゃん ★管理者（お兄ちゃん本人！）") && !u.contains(admin_key))
+    );
+
+    let raw_json_final = fs::read_to_string(&comments_json_path).unwrap();
+    assert!(!raw_json_final.contains("mysecret"));
+    assert!(!raw_json_final.contains(admin_key));
+
+    // 管理者トリップを空欄保存するとクリアされ、同じ鍵でも通常トリップに戻る
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/comments/trip",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("admin_trip_key", "")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        "/_admin/comments?trip_saved=1"
+    );
+    assert_eq!(state.comments.effective_admin_trip_sha256(), None);
+
+    let (st, _, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "198.51.100.58",
+        &[
+            ("slug", "about"),
+            ("author", &format!("standard#{admin_key}")),
+            ("body", "クリア後"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let last_after_clear = state.comments.list_for_slug("about").pop().unwrap();
+    assert!(!last_after_clear.is_admin_cap);
+    assert_eq!(
+        last_after_clear.trip.as_deref(),
+        Some(compute_tripcode(admin_key).as_str())
     );
 }

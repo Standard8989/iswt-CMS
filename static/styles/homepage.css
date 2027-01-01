@@ -571,6 +571,16 @@ span.comment-id {
 strong.comment-author {
 	color: #002;
 }
+span.comment-trip {
+	color: #060;
+	font-weight: bold;
+	font-family: monospace;
+	font-size: 0.95em;
+}
+span.comment-cap {
+	color: #b00;
+	font-weight: bold;
+}
 span.comment-ai-badge {
 	color: #227;
 	font-weight: bold;

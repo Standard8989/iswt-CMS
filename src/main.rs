@@ -220,6 +220,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/_comments/post", post(comments::post_submit_comment))
         .route("/_admin/comments", get(comments::show_comments_admin))
         .route(
+            "/_admin/comments/trip",
+            post(comments::post_save_admin_trip),
+        )
+        .route(
             "/_admin/comments/delete",
             post(comments::post_delete_comment),
         )

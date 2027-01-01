@@ -27,6 +27,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "nat
 serde = { version = "1", features = ["derive"] }
 # `data/admin.json` の読み書き用 JSON パーサ
 serde_json = "1"
+sha2 = "0.10"
 # アトミックなファイル書き込み（一時ファイル作成→rename）およびテスト用一時ディレクトリ
 tempfile = "3"
 # Rust 標準には無い非同期ランタイム（#[tokio::main]・非同期 TCP 待ち受け・タイマー等を有効化）

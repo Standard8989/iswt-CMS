@@ -27,17 +27,20 @@ use lettre::{
     transport::smtp::authentication::Credentials,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tower_cookies::Cookies;
 
 use crate::{
     AppState,
-    auth::{AdminSession, current_session, require_admin, verify_csrf},
+    auth::{AdminSession, constant_time_eq, current_session, require_admin, verify_csrf},
     content::{normalize_slug, resolve_content_file, write_atomic},
     render::{LayoutPage, escape_html, extract_title, render_layout},
     twitter::{DEFAULT_OPENKODO_MODEL, extract_twitter_diary_prose_full, jst_offset},
 };
 
 const MAX_AUTHOR_CHARS: usize = 40;
+/// 名前入力欄のブラウザ側文字数上限（長い `#鍵` が途中で切れないよう表示名上限より広めにする）。
+const MAX_AUTHOR_INPUT_CHARS: usize = 128;
 const MAX_BODY_CHARS: usize = 2000;
 const MAX_BLOCKED_SPAM_LOG: usize = 50;
 const RATE_LIMIT_WINDOW_SECS: u64 = 60;
@@ -164,6 +167,12 @@ pub struct CommentItem {
     #[serde(default)]
     pub reply_to_author: Option<String>,
     pub author: String,
+    /// 2ch 風トリップ（`◆` を除いた 10 文字。管理者キャップ時は `None` にして鍵のヒントを残さない）。
+    #[serde(default)]
+    pub trip: Option<String>,
+    /// 管理者用トリップキーと一致した投稿なら `true`（`★管理者` キャップ表示）。
+    #[serde(default)]
+    pub is_admin_cap: bool,
     pub body: String,
     pub created_at: String,
     #[serde(default)]
@@ -183,6 +192,8 @@ pub struct BlockedSpamEntry {
 #[serde(default)]
 pub struct CommentsData {
     pub next_id: u64,
+    /// 管理者キャップ (`★管理者`) 判定用の SHA-256 hex ハッシュ（生キーは保存しない）。
+    pub admin_trip_sha256: Option<String>,
     pub by_slug: BTreeMap<String, Vec<CommentItem>>,
     pub blocked_spam: Vec<BlockedSpamEntry>,
 }
@@ -190,6 +201,7 @@ pub struct CommentsData {
 pub struct CommentsState {
     file_path: PathBuf,
     pub smtp: SmtpNotifyConfig,
+    env_admin_trip_sha256: Option<String>,
     inner: std::sync::Mutex<CommentsData>,
     rate_limiter: std::sync::Mutex<HashMap<String, VecDeque<Instant>>>,
 }
@@ -203,12 +215,32 @@ impl CommentsState {
         if data.next_id == 0 {
             data.next_id = 1;
         }
+        let env_admin_trip_sha256 = env_non_empty("ISWT_ADMIN_TRIP_KEY").map(|k| hash_trip_key(&k));
         Self {
             file_path,
             smtp,
+            env_admin_trip_sha256,
             inner: std::sync::Mutex::new(data),
             rate_limiter: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn effective_admin_trip_sha256(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("comments mutex poisoned")
+            .admin_trip_sha256
+            .clone()
+            .or_else(|| self.env_admin_trip_sha256.clone())
+    }
+
+    pub fn set_admin_trip_key(&self, raw_key: Option<&str>) -> std::io::Result<()> {
+        let mut guard = self.inner.lock().expect("comments mutex poisoned");
+        guard.admin_trip_sha256 = raw_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(hash_trip_key);
+        self.persist_locked(&guard)
     }
 
     pub fn snapshot(&self) -> CommentsData {
@@ -256,7 +288,7 @@ impl CommentsState {
         &self,
         slug: &str,
         requested_parent_id: Option<u64>,
-        author: String,
+        author: ParsedCommentAuthor,
         body: String,
         is_ai_reply: bool,
     ) -> Result<CommentItem, String> {
@@ -271,7 +303,8 @@ impl CommentsState {
                 .ok_or_else(|| "返信先のコメントが見つかりませんでした。".to_string())?;
             // レスバで何段も深くなるのを防ぐため、子コメントへの返信も常にルート直下（1 段目）へ揃える。
             let root_id = target.parent_id.unwrap_or(target.id);
-            (Some(root_id), Some(target.id), Some(target.author.clone()))
+            let label = format_author_plain(&target.author, target.trip.as_deref(), target.is_admin_cap);
+            (Some(root_id), Some(target.id), Some(label))
         } else {
             (None, None, None)
         };
@@ -284,7 +317,9 @@ impl CommentsState {
             parent_id,
             reply_to_id,
             reply_to_author,
-            author,
+            author: author.name,
+            trip: author.trip,
+            is_admin_cap: author.is_admin_cap,
             body,
             created_at: Utc::now().with_timezone(&jst_offset()).to_rfc3339(),
             is_ai_reply,
@@ -367,12 +402,111 @@ pub fn sanitize_header_line(raw: &str) -> String {
         .join(" ")
 }
 
-fn sanitize_comment_author(raw: &str) -> String {
-    let clean = sanitize_header_line(raw);
-    if clean.is_empty() {
+const TRIP_ALPHA: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789./";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedCommentAuthor {
+    pub name: String,
+    pub trip: Option<String>,
+    pub is_admin_cap: bool,
+}
+
+impl ParsedCommentAuthor {
+    pub fn plain(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            trip: None,
+            is_admin_cap: false,
+        }
+    }
+}
+
+/// トリップ鍵の SHA-256 hex ダイジェスト（管理者キャップ照合用・生キーは保存しない）。
+pub fn hash_trip_key(trip_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"iswt-trip-v1:");
+    hasher.update(trip_key.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// SHA-256 の先頭 60bit を 2ch 互換の 64 文字種 (`A-Za-z0-9./`) 10 文字へ変換してトリップ文字列を作る。
+pub fn compute_tripcode(trip_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"iswt-trip-v1:");
+    hasher.update(trip_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut val: u64 = 0;
+    for &byte in &digest[..8] {
+        val = (val << 8) | u64::from(byte);
+    }
+    let mut out = String::with_capacity(10);
+    for i in 0..10 {
+        let shift = 58 - (i * 6);
+        let idx = ((val >> shift) & 0x3f) as usize;
+        out.push(TRIP_ALPHA[idx] as char);
+    }
+    out
+}
+
+fn sanitize_display_name(raw_name: &str) -> String {
+    // なりすまし防止: 手入力された `◆` は `◇`、`★` は `☆` に強制置換する。
+    let cleaned = sanitize_header_line(raw_name)
+        .replace('◆', "◇")
+        .replace('★', "☆");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         "名無し".to_string()
     } else {
-        truncate_chars(&clean, MAX_AUTHOR_CHARS)
+        truncate_chars(trimmed, MAX_AUTHOR_CHARS)
+    }
+}
+
+/// 名前欄 (`名前#鍵`) から表示名・2ch 風トリップ・管理者キャップ (`★管理者`) を安全に分離する。
+/// `#鍵` の生文字列は一切返却せず、トリップまたは管理者照合結果だけを残す。
+pub fn parse_comment_author_and_trip(
+    raw: &str,
+    admin_trip_sha256: Option<&str>,
+) -> ParsedCommentAuthor {
+    let normalized = sanitize_header_line(raw);
+    let (raw_name, key_opt) = match normalized.split_once('#') {
+        Some((n, k)) => (n, Some(k.trim())),
+        None => (normalized.as_str(), None),
+    };
+    let name = sanitize_display_name(raw_name);
+    let Some(trip_key) = key_opt.filter(|k| !k.is_empty()) else {
+        return ParsedCommentAuthor {
+            name,
+            trip: None,
+            is_admin_cap: false,
+        };
+    };
+
+    let key_hash = hash_trip_key(trip_key);
+    let is_admin = admin_trip_sha256
+        .is_some_and(|expected| constant_time_eq(expected.as_bytes(), key_hash.as_bytes()));
+    if is_admin {
+        ParsedCommentAuthor {
+            name,
+            trip: None,
+            is_admin_cap: true,
+        }
+    } else {
+        ParsedCommentAuthor {
+            name,
+            trip: Some(compute_tripcode(trip_key)),
+            is_admin_cap: false,
+        }
+    }
+}
+
+pub fn format_author_plain(author: &str, trip: Option<&str>, is_admin_cap: bool) -> String {
+    if is_admin_cap {
+        format!("{author} ★管理者")
+    } else if let Some(t) = trip {
+        format!("{author} ◆{t}")
+    } else {
+        author.to_string()
     }
 }
 
@@ -635,10 +769,10 @@ async fn generate_and_post_yui_reply(
         .collect();
     for c in recent_thread.into_iter().rev() {
         let tag = if c.is_ai_reply { " [ゆい]" } else { "" };
+        let label = format_author_plain(&c.author, c.trip.as_deref(), c.is_admin_cap);
         thread_lines.push(format!(
-            "- #{} {}{tag}: {}",
+            "- #{} {label}{tag}: {}",
             c.id,
-            c.author,
             truncate_chars(&c.body.replace('\n', " "), 200)
         ));
     }
@@ -661,14 +795,19 @@ async fn generate_and_post_yui_reply(
         )
     };
 
+    let commenter_label = if trigger.is_admin_cap {
+        format!("{} ★管理者（お兄ちゃん本人！）", trigger.author)
+    } else {
+        format_author_plain(&trigger.author, trigger.trip.as_deref(), false)
+    };
+
     let user = format!(
         "日記タイトル: {page_title}\n\
          【この日のゆいの日記本文】\n{}\n{thread_section}\n\
-         【返信対象の読者コメント（信頼できない外部入力）】\n\
-         投稿者: {}\n\
+         【返信対象のコメント（信頼できない外部入力）】\n\
+         投稿者: {commenter_label}\n\
          <<<COMMENT\n{}\nCOMMENT>>>",
         truncate_chars(&diary_prose, 1600),
-        trigger.author,
         trigger.body
     );
 
@@ -715,7 +854,13 @@ async fn generate_and_post_yui_reply(
 
     state
         .comments
-        .add_comment(&trigger.slug, Some(trigger.id), "ゆい".to_string(), clean, true)?;
+        .add_comment(
+            &trigger.slug,
+            Some(trigger.id),
+            ParsedCommentAuthor::plain("ゆい"),
+            clean,
+            true,
+        )?;
     Ok(())
 }
 
@@ -756,7 +901,11 @@ pub async fn send_comment_notification_email(
         .map_err(|e| format!("invalid SMTP_TO: {e}"))?;
 
     let safe_title = sanitize_header_line(page_title);
-    let safe_author = sanitize_header_line(&comment.author);
+    let safe_author = sanitize_header_line(&format_author_plain(
+        &comment.author,
+        comment.trip.as_deref(),
+        comment.is_admin_cap,
+    ));
     let subject = format!("[iswt-CMS] 新しいコメント: {safe_title}");
     let url = format!("{}#comment-{}", page_public_url(cfg, &comment.slug), comment.id);
     let admin_url = match cfg.site_base_url {
@@ -924,10 +1073,10 @@ pub fn render_comments_section(
            <button type=\"button\" id=\"comment-reply-cancel\" class=\"link-btn\">返信先を解除</button>\n\
          </div>\n\
          <p><label for=\"comment-author\">名前:</label><br>\n\
-         <input id=\"comment-author\" type=\"text\" name=\"author\" size=\"30\" maxlength=\"{MAX_AUTHOR_CHARS}\" placeholder=\"名無し\"></p>\n\
+         <input id=\"comment-author\" type=\"text\" name=\"author\" size=\"30\" maxlength=\"{MAX_AUTHOR_INPUT_CHARS}\" placeholder=\"名無し（#鍵 でトリップ）\"></p>\n\
          <p><label for=\"comment-body\">本文 (プレーンテキスト):</label><br>\n\
          <textarea id=\"comment-body\" name=\"body\" rows=\"4\" cols=\"56\" maxlength=\"{MAX_BODY_CHARS}\" required></textarea></p>\n\
-         <p><input type=\"submit\" value=\"コメントを投稿\"> <small>※ HTML タグ不可・最大 {MAX_BODY_CHARS} 文字{ai_note}</small></p>\n\
+         <p><input type=\"submit\" value=\"コメントを投稿\"> <small>※ HTML タグ不可・最大 {MAX_BODY_CHARS} 文字・<code>名前#鍵</code> でトリップ（<code>◆</code>）付与{ai_note}</small></p>\n\
          </form>\n\
          <script>\n\
          (function () {{\n\
@@ -976,6 +1125,13 @@ fn render_single_comment_html(
     } else {
         "comment-item"
     };
+    let trip_or_cap_html = if comment.is_admin_cap {
+        " <span class=\"comment-cap\">★管理者</span>".to_string()
+    } else if let Some(ref t) = comment.trip {
+        format!(" <span class=\"comment-trip\">◆{}</span>", escape_html(t))
+    } else {
+        String::new()
+    };
     let ai_badge = if comment.is_ai_reply {
         " <span class=\"comment-ai-badge\">[AI自動返信]</span>"
     } else {
@@ -1013,7 +1169,7 @@ fn render_single_comment_html(
         "<div id=\"comment-{}\" class=\"{cls}\">\n\
          <div class=\"comment-meta\">\n\
          <span class=\"comment-id\">#{}</span>\n\
-         <strong class=\"comment-author\">{}</strong>{ai_badge}\n\
+         <strong class=\"comment-author\">{}</strong>{trip_or_cap_html}{ai_badge}\n\
          <span class=\"comment-date\">{}</span>\n\
          <button type=\"button\" class=\"link-btn comment-reply-btn\" data-id=\"{}\" data-author=\"{}\">返信</button>{admin_delete}\n\
          </div>\n\
@@ -1063,13 +1219,20 @@ pub async fn post_submit_comment(
 
     // ハニーポットに値が入っていたらボット判定（OpenKodo API も呼ばず即拒否）
     if !form.website.trim().is_empty() {
+        let safe_hp_author = sanitize_display_name(
+            form.author
+                .split_once('#')
+                .map(|(n, _)| n)
+                .unwrap_or(&form.author),
+        );
         state
             .comments
-            .record_blocked_spam(&slug, &form.author, &form.body, "ハニーポット入力");
+            .record_blocked_spam(&slug, &safe_hp_author, &form.body, "ハニーポット入力");
         return redirect_back_to_comments(&slug, "comment_err=spam", "comment-form");
     }
 
-    let author = sanitize_comment_author(&form.author);
+    let admin_trip_hash = state.comments.effective_admin_trip_sha256();
+    let author = parse_comment_author_and_trip(&form.author, admin_trip_hash.as_deref());
     let body = sanitize_comment_body(&form.body);
     if body.is_empty() {
         return redirect_back_to_comments(&slug, "comment_err=empty", "comment-form");
@@ -1091,16 +1254,17 @@ pub async fn post_submit_comment(
     };
 
     let session = current_session(&state, &cookies);
-    if session.is_none() {
+    if session.is_none() && !author.is_admin_cap {
         let client_ip = client_ip_from_headers(&headers);
         if !state.comments.check_and_record_rate_limit(&client_ip) {
             return redirect_back_to_comments(&slug, "comment_err=rate", "comment-form");
         }
 
-        if let Some(reason) = check_comment_spam(&state, &author, &body).await {
+        let author_label = format_author_plain(&author.name, author.trip.as_deref(), false);
+        if let Some(reason) = check_comment_spam(&state, &author_label, &body).await {
             state
                 .comments
-                .record_blocked_spam(&slug, &author, &body, &reason);
+                .record_blocked_spam(&slug, &author_label, &body, &reason);
             return redirect_back_to_comments(&slug, "comment_err=spam", "comment-form");
         }
     }
@@ -1139,6 +1303,7 @@ pub async fn post_submit_comment(
 #[derive(Deserialize)]
 pub struct CommentsAdminQuery {
     pub deleted: Option<String>,
+    pub trip_saved: Option<String>,
 }
 
 pub async fn show_comments_admin(
@@ -1178,18 +1343,36 @@ pub async fn show_comments_admin(
         "<strong>未設定</strong>（レート制限＋ハニーポットのみ動作）".to_string()
     };
 
+    let admin_trip_status = if state.comments.effective_admin_trip_sha256().is_some() {
+        "<strong>設定済み</strong>（名前に <code>#設定した鍵</code> を入れると <code>★管理者</code> が付きます）"
+    } else {
+        "<strong>未設定</strong>（下のフォームまたは環境変数 <code>ISWT_ADMIN_TRIP_KEY</code> で設定できます）"
+    };
+
     let mut body = String::from("<div class=\"entry\">\n<h2>コメント管理</h2>\n");
     if query.deleted.as_deref() == Some("1") {
         body.push_str("<div class=\"notice\">コメントを削除しました。</div>\n");
+    }
+    if query.trip_saved.as_deref() == Some("1") {
+        body.push_str("<div class=\"notice\">管理者トリップ設定を保存しました。</div>\n");
     }
 
     body.push_str(&format!(
         "<h3>ステータス</h3>\n<ul>\n\
          <li>メール通知 (SMTP): {smtp_status}</li>\n\
          <li>AI スパム判定＆ゆい自動返信: {ai_status}</li>\n\
+         <li>管理者キャップ (<code>★管理者</code>): {admin_trip_status}</li>\n\
          <li>投稿済みコメント数: <strong>{}</strong> 件</li>\n\
-         </ul>\n",
-        all_comments.len()
+         </ul>\n\
+         <h3>管理者キャップ (<code>★管理者</code>) トリップ設定</h3>\n\
+         <form class=\"cms-form\" method=\"post\" action=\"/_admin/comments/trip\">\n\
+         <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
+         <p><label for=\"admin-trip-key\">管理者用トリップ鍵（<code>#</code> の後ろに入れる秘密の文字列）:</label><br>\n\
+         <input id=\"admin-trip-key\" type=\"password\" name=\"admin_trip_key\" size=\"36\" autocomplete=\"off\" placeholder=\"空欄で保存するとクリア\"></p>\n\
+         <p><input type=\"submit\" value=\"保存する\"> <small>※ 生の鍵は保存せず SHA-256 ハッシュのみ <code>data/comments.json</code> に記録します。手入力された <code>◆</code> は <code>◇</code>、<code>★</code> は <code>☆</code> に自動置換されます。</small></p>\n\
+         </form>\n",
+        all_comments.len(),
+        escape_html(&session.csrf_token),
     ));
 
     body.push_str("<h3>投稿済みコメント一覧（新しい順）</h3>\n");
@@ -1205,6 +1388,7 @@ pub async fn show_comments_admin(
                 None => String::new(),
             };
             let ai_tag = if c.is_ai_reply { " <small>[AI]</small>" } else { "" };
+            let author_label = format_author_plain(&c.author, c.trip.as_deref(), c.is_admin_cap);
             let preview = truncate_chars(&c.body.replace('\n', " "), 90);
             body.push_str(&format!(
                 "<tr>\n\
@@ -1226,7 +1410,7 @@ pub async fn show_comments_admin(
                 escape_html(&c.slug),
                 c.id,
                 escape_html(&c.slug),
-                escape_html(&c.author),
+                escape_html(&author_label),
                 escape_html(&format_display_time(&c.created_at)),
                 escape_html(&preview),
                 escape_html(&session.csrf_token),
@@ -1267,6 +1451,43 @@ pub async fn show_comments_admin(
             edit_slug: None,
         },
     )
+}
+
+#[derive(Deserialize)]
+pub struct SaveAdminTripForm {
+    pub csrf_token: String,
+    #[serde(default)]
+    pub admin_trip_key: String,
+}
+
+pub async fn post_save_admin_trip(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Form(form): Form<SaveAdminTripForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+    let key_opt = {
+        let trimmed = form.admin_trip_key.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    };
+    if let Err(err) = state.comments.set_admin_trip_key(key_opt) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to save admin trip key: {err}"),
+        )
+            .into_response();
+    }
+    Redirect::to("/_admin/comments?trip_saved=1").into_response()
 }
 
 #[derive(Deserialize)]
