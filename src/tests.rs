@@ -4344,13 +4344,106 @@ async fn twitter_tags_search_isolation_ai_tags_backfill_and_memory_work() {
             .lock()
             .unwrap()
             .iter()
-            .any(|u| u.contains("既存タグ一覧") && u.contains("ラーメン(1)"))
+            .any(|u| u.contains("参考: 既存タグ一覧") && u.contains("ラーメン") && !u.contains("ラーメン(1)"))
     );
     assert!(
         seen_users
             .lock()
             .unwrap()
             .iter()
-            .any(|u| u.contains("既存の Twitter 日記タグ一覧") && u.contains("ラーメン(2)"))
+            .any(|u| u.contains("参考：既存の Twitter 日記タグ") && u.contains("ラーメン") && !u.contains("ラーメン(2)"))
     );
+}
+
+#[tokio::test]
+async fn twitter_force_retag_uses_unbiased_two_pass_and_synonym_merge() {
+    let seen_pass1_users = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let pass2_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_p1 = Arc::clone(&seen_pass1_users);
+    let p2_flag = Arc::clone(&pass2_called);
+
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let seen_p1 = Arc::clone(&seen_p1);
+            let p2_flag = Arc::clone(&p2_flag);
+            async move {
+                let sys = payload["messages"][0]["content"].as_str().unwrap_or("").to_string();
+                let usr = payload["messages"][1]["content"].as_str().unwrap_or("").to_string();
+                let reply = if sys.contains("タグ名寄せ") {
+                    p2_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    serde_json::json!({ "map": { "大学": "大学生活", "家族": "" } }).to_string()
+                } else {
+                    seen_p1.lock().unwrap().push(usr.clone());
+                    if usr.contains("コミケ") {
+                        "TAGS: コミケ, 大学, 兄弟".to_string()
+                    } else {
+                        "TAGS: 艦これ, 大学生活, 家族".to_string()
+                    }
+                };
+                axum::Json(serde_json::json!({
+                    "choices": [{ "message": { "content": reply } }]
+                }))
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+    let mock_base = format!("http://{mock_addr}/v1");
+
+    let ((app, _guard, content_dir), _state) = setup_test_app_with_twitter(
+        true,
+        Some("p2-token"),
+        Some(&mock_base),
+        Some("p2-key"),
+    );
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+    fs::create_dir_all(content_dir.join("twitter")).unwrap();
+    fs::write(
+        content_dir.join("twitter/2026-12-01.md"),
+        "# 2026-12-01「コミケの日」\n<!-- tags: twitter-diary, 家族 -->\n\n## ゆいの日記\n\nコミケのチケット買ったよ！\n",
+    )
+    .unwrap();
+    fs::write(
+        content_dir.join("twitter/2026-12-02.md"),
+        "# 2026-12-02「艦これの日」\n<!-- tags: twitter-diary, 家族 -->\n\n## ゆいの日記\n\n艦これのイベント頑張ってた！\n",
+    )
+    .unwrap();
+
+    let (st, hdrs, _) = send_form_post(
+        &app,
+        "/_admin/twitter/backfill-tags",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("force", "1")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/_admin/twitter?tags_queued=2");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if pass2_called.load(std::sync::atomic::Ordering::SeqCst)
+            && fs::read_to_string(content_dir.join("twitter/2026-12-01.md"))
+                .unwrap()
+                .contains("コミケ, 大学生活")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for 2-pass retag");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Pass 1 では既存タグ一覧が一切渡されていないこと（初期バイアスなし）
+    for usr in seen_pass1_users.lock().unwrap().iter() {
+        assert!(!usr.contains("既存タグ一覧"));
+    }
+    let md1 = fs::read_to_string(content_dir.join("twitter/2026-12-01.md")).unwrap();
+    let md2 = fs::read_to_string(content_dir.join("twitter/2026-12-02.md")).unwrap();
+    assert!(md1.contains("<!-- tags: twitter-diary, コミケ, 大学生活 -->"));
+    assert!(!md1.contains("兄弟"));
+    assert!(md2.contains("<!-- tags: twitter-diary, 艦これ, 大学生活 -->"));
+    assert!(!md2.contains("家族"));
 }

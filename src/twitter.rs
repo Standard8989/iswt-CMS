@@ -414,6 +414,13 @@ fn is_empty_memory_marker(raw: &str) -> bool {
     matches!(t.as_str(), "" | "なし" | "無し" | "特になし" | "変更なし" | "none" | "n/a" | "-")
 }
 
+fn is_framing_artifact_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "日常" | "日記" | "雑談" | "つぶやき" | "兄妹" | "兄弟" | "妹" | "観察日記"
+    )
+}
+
 /// AI 出力または補完応答から 1〜4 個の安全な日本語タグを取り出す。
 pub fn sanitize_ai_tags(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -431,6 +438,7 @@ pub fn sanitize_ai_tags(raw: &str) -> Vec<String> {
         if cleaned.is_empty()
             || cleaned.eq_ignore_ascii_case("twitter-diary")
             || is_empty_memory_marker(&cleaned)
+            || is_framing_artifact_tag(&cleaned)
         {
             continue;
         }
@@ -516,6 +524,7 @@ fn collect_twitter_tag_counts_map(
     counts
 }
 
+/// 頻度バイアスを避けるため、上位 N 個の語彙を選んだ上で **件数を隠して五十音／辞書順** に並べて渡す。
 fn format_existing_tags_prompt_list(counts: &HashMap<String, (String, usize)>) -> String {
     if counts.is_empty() {
         return String::new();
@@ -528,11 +537,13 @@ fn format_existing_tags_prompt_list(counts: &HashMap<String, (String, usize)>) -
         b.1.cmp(&a.1)
             .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
     });
-    list.into_iter()
+    let mut selected: Vec<&str> = list
+        .into_iter()
         .take(MAX_EXISTING_TAGS_PROMPT)
-        .map(|(name, cnt)| format!("{name}({cnt})"))
-        .collect::<Vec<_>>()
-        .join(", ")
+        .map(|(name, _)| name)
+        .collect();
+    selected.sort_by_key(|a| a.to_lowercase());
+    selected.join(", ")
 }
 
 fn record_tags_into_counts(counts: &mut HashMap<String, (String, usize)>, tags: &[String]) {
@@ -1631,7 +1642,7 @@ fn build_openkodo_system_prompt(extra_prompt: &str, has_existing_draft: bool) ->
          - 書き出しの挨拶や決め台詞を毎日同じフレーズに固定せず、その日の出来事や気分に合う自然な入り方で始めてください。\n\n\
          読みやすさと構成:\n\
          - **1 行目**に必ず `TITLE: ` に続けて、読者が思わず中身を開きたくなる感情のこもった短いタイトル（**8〜20 文字程度**、カギ括弧 `「」` 不要、例: `TITLE: バケツプリンと深夜の実装`）を書いてください。\n\
-         - **2 行目**に必ず `TAGS: ` に続けて、その日の出来事・話題を表す自然な日本語の短いタグを **3〜4 個** カンマ区切りで書いてください（`#` 不要・`twitter-diary` やアカウント名は入れない、例: `TAGS: 大学生活, Rust, 料理, 夜更かし`）。既存のタグ一覧が渡されている場合は、**表記ゆれさせず既存タグをそのまま再利用することを強く優先**し、どうしても当てはまらない新しい話題だけ新規タグを作ってください（1 記事きりの細かい造語タグを増やさないこと）。\n\
+         - **2 行目**に必ず `TAGS: ` に続けて、その日の出来事・話題を表す自然な日本語の短いタグを **3〜4 個** カンマ区切りで書いてください（`#` 不要・`twitter-diary` やアカウント名は入れない、例: `TAGS: 大学生活, Rust, 料理, 献血`）。手順として **①まず本文の具体的な話題だけから 3〜4 個を選び、②既存タグ一覧がある場合は表記ゆれ（例: `Rust言語`→`Rust`、`大学`→`大学生活`）を揃える目的だけで同じ意味の既存タグへ寄せてください**。当てはまらないのに無理やり既存タグへ寄せないこと。また、語り手が妹（ゆい）でお兄ちゃんを見守る形式なだけなので「家族」「兄妹」「兄弟」「妹」「日常」「日記」「雑談」のような枠組みだけのタグは付けず（両親や実家が主役の日のみ「家族」可）、「昼夜逆転」「夜更かし」「睡眠」も本当にその日の主役だった時だけ付けてください。\n\
          - **3 行目**に `MEMORY_UPDATE: ` に続けて、今後の日記や返信で覚えておくべき「お兄ちゃんについての新しい恒久的な事実（趣味・よく遊ぶゲーム・食の好み・口癖・大学や生活リズム・よく出てくる人や話題など）」があれば **1〜2 個の短い箇条書き（なければ `なし`）** で書いてください。天気やその日限りの出来事、すでにメモにある内容は書かないでください。\n\
          - **4 行目**は空行にし、**5 行目以降**に本文を **500〜1,000文字程度（3〜5 段落）** で書いてください。\n\
          - 時刻表みたいに順番になぞる作業報告はやめて、その日いちばん心が動いた流れを 2〜3 個選んで会話みたいに自然に繋いでください（意味の薄い一言だけの投稿は無理に拾わなくて OK）。\n\
@@ -1675,7 +1686,7 @@ fn build_openkodo_user_header(
 
     if !existing_tags.trim().is_empty() {
         user.push_str(&format!(
-            "【既存の Twitter 日記タグ一覧（表記ゆれ防止のため、近い話題があれば必ずここから再利用すること）】\n{existing_tags}\n\n"
+            "【参考：既存の Twitter 日記タグ（表記ゆれ統一用・該当しない話題は無理に選ばず新規タグを作ってOK）】\n{existing_tags}\n\n"
         ));
     }
 
@@ -3047,16 +3058,18 @@ async fn request_openkodo_tags_for_diary(
 ) -> Result<Vec<String>, String> {
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let system = "あなたは日記のタグ付け担当です。\n\
-        与えられた日記のタイトルと本文から、話題を表す自然な日本語の短いタグを **3〜4 個** 選んでください。\n\
+        与えられた日記のタイトルと本文から、その日に実際に主役だった具体的な話題を表す自然な日本語の短いタグを **3〜4 個** 選んでください。\n\
         ルール:\n\
         - 1 行で `TAGS: タグ1, タグ2, タグ3` の形式だけ出力する\n\
         - `#` や `twitter-diary`、アカウント名、括弧は入れない\n\
-        - **既存タグ一覧がある場合は、同じ・近い話題に既存タグをそのまま再利用することを強く優先** し、表記ゆれや 1 記事きりの細かい造語タグを増やさない\n\
-        - 既存タグで当てはまらない新しい話題だけ新規タグを作ってよい（抽象的すぎる「日記」「雑談」は避け、ゲーム名・技術名・料理・大学生活・イベント等の少し広めで再利用しやすい言葉にする）";
+        - **思考手順**: ①まず既存タグ一覧を見ずに本文固有の話題から 3〜4 個決め、②既存タグ一覧が与えられている場合のみ、同じ意味の表記ゆれ（例: `Rust言語`→`Rust`、`大学`→`大学生活`、`艦隊これくしょん`→`艦これ`）を統一する目的で寄せる\n\
+        - 本文の主役ではない話題を無理に既存タグへ当てはめないこと\n\
+        - **重要**: 語り手が妹（ゆい）でお兄ちゃんの話をする形式なだけなので、「家族」「兄妹」「兄弟」「妹」「日常」「日記」「雑談」「観察日記」は絶対に付けない（実際に両親や実家が主役の日だけ「家族」可）\n\
+        - 「昼夜逆転」「睡眠」「夜更かし」なども、本当にその日のメイン話題だった時だけ付けること（ちょっと夜遅い程度で毎回付けない）";
     let existing_section = if existing_tags_text.trim().is_empty() {
         String::new()
     } else {
-        format!("既存タグ一覧（件数順・再利用を最優先）:\n{existing_tags_text}\n\n")
+        format!("参考: 既存タグ一覧（表記ゆれ統一のみ・無理に流用しない）:\n{existing_tags_text}\n\n")
     };
     let user = format!(
         "{existing_section}タイトル: {title}\n本文:\n{}",
@@ -3068,7 +3081,7 @@ async fn request_openkodo_tags_for_diary(
             { "role": "system", "content": system },
             { "role": "user", "content": user }
         ],
-        "temperature": 0.3,
+        "temperature": 0.45,
         "max_tokens": 1024,
         "reasoning_effort": "none"
     });
@@ -3115,6 +3128,133 @@ async fn request_openkodo_tags_for_diary(
     Ok(tags)
 }
 
+/// 2 パス再タグ付けの Pass 2: 全件から独立抽出した生タグの表記ゆれ・同義語だけを 1 回の AI 呼び出しで統合する。
+async fn request_openkodo_tag_merge_map(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    raw_counts: &HashMap<String, (String, usize)>,
+) -> Result<HashMap<String, String>, String> {
+    let mut entries: Vec<(&str, usize)> = raw_counts
+        .values()
+        .map(|(name, cnt)| (name.as_str(), *cnt))
+        .collect();
+    if entries.len() <= 1 {
+        return Ok(HashMap::new());
+    }
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    let list_text = entries
+        .into_iter()
+        .take(300)
+        .map(|(name, cnt)| format!("- {name} ({cnt})"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let system = "あなたはブログのタグ名寄せ・表記ゆれ整理係です。\n\
+        与えられたタグ一覧（出現件数付き）を見て、**同じ意味・表記ゆれ・ほぼ同じ話題** だけを 1 つの標準タグへ寄せる JSON 対応表を作ってください。\n\
+        ルール:\n\
+        - 変更が必要なタグだけ `{ \"map\": { \"元タグ\": \"標準タグ\" } }` の JSON 形式で出力する\n\
+        - 変更不要なタグ（固有のゲーム名・イベント・食べ物・技術名など）は出力しない\n\
+        - 意味の違う話題を無理やり 1 つの広いタグに統合しないこと（多様性を残す！）\n\
+        - 語り口の枠組みだけのメタタグ（`兄妹`, `兄弟`, `妹`, `日常`, `日記`, `雑談`, `観察日記` 等）は値を `\"\"`（空文字＝削除）にする\n\
+        - JSON のみ出力し、説明文は書かない";
+    let payload = serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": format!("【タグ一覧】\n{list_text}") }
+        ],
+        "temperature": 0.2,
+        "max_tokens": 4096,
+        "reasoning_effort": "none",
+        "response_format": { "type": "json_object" }
+    });
+
+    let resp = client
+        .post(&endpoint)
+        .bearer_auth(api_key)
+        .timeout(StdDuration::from_secs(90))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("通信失敗: {e}"))?;
+    let status = resp.status();
+    let raw_text = resp.text().await.map_err(|e| format!("読込失敗: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    let parsed: OpenKodoChatResponse =
+        serde_json::from_str(&raw_text).map_err(|e| format!("JSON 解析失敗: {e}"))?;
+    let content = parsed
+        .choices
+        .and_then(|mut c| c.pop())
+        .and_then(|c| c.message)
+        .and_then(|m| m.content)
+        .and_then(|v| extract_openkodo_content(&v))
+        .ok_or_else(|| "空の応答".to_string())?;
+    let cleaned = strip_think_blocks(&content);
+    let cleaned = cleaned
+        .trim()
+        .strip_prefix("```json")
+        .or_else(|| cleaned.trim().strip_prefix("```"))
+        .map(|s| s.trim().strip_suffix("```").unwrap_or(s).trim())
+        .unwrap_or(cleaned.trim());
+    let val: serde_json::Value =
+        serde_json::from_str(cleaned).map_err(|e| format!("名寄せ JSON 解析失敗: {e}"))?;
+    let mut map = HashMap::new();
+    if let Some(obj) = val.get("map").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let Some(target) = v.as_str() else {
+                continue;
+            };
+            let clean_k = k.trim().to_lowercase();
+            let clean_v = target
+                .trim()
+                .trim_start_matches('#')
+                .replace("<!--", "")
+                .replace("-->", "")
+                .replace(['\r', '\n', '\t', '<', '>', '{', '}'], "")
+                .trim()
+                .to_string();
+            if !clean_k.is_empty() {
+                map.insert(clean_k, truncate_chars(&clean_v, 20));
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn apply_tag_merge_map(tags: &[String], merge_map: &HashMap<String, String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for tag in tags {
+        let mapped = merge_map
+            .get(&tag.to_lowercase())
+            .map(String::as_str)
+            .unwrap_or(tag.as_str())
+            .trim();
+        if mapped.is_empty()
+            || mapped.eq_ignore_ascii_case("twitter-diary")
+            || is_empty_memory_marker(mapped)
+            || is_framing_artifact_tag(mapped)
+        {
+            continue;
+        }
+        if seen.insert(mapped.to_lowercase()) {
+            out.push(mapped.to_string());
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
 #[derive(Deserialize)]
 pub struct BackfillTagsForm {
     csrf_token: String,
@@ -3122,7 +3262,9 @@ pub struct BackfillTagsForm {
     force: Option<String>,
 }
 
-/// `POST /_admin/twitter/backfill-tags` — 過去 Twitter 日記に既存タグを再利用しながら 3〜4 個の AI タグを補完・統一付与する。
+/// `POST /_admin/twitter/backfill-tags` —
+/// - `force=false`: 未付与日記だけ、件数なしの辞書順既存タグ一覧を参考にしつつトピック優先で補完。
+/// - `force=true`: バイアスを避ける 2 パス方式（Pass 1: 既存タグ非参照で全件独立抽出 → Pass 2: 1 回の名寄せ API で表記ゆれのみ統合）。
 pub async fn post_backfill_twitter_tags(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
@@ -3185,52 +3327,113 @@ pub async fn post_backfill_twitter_tags(
         let model = task_state.twitter_config.get().openkodo_model;
         let base_url = task_state.twitter_env.openkodo_base_url.clone();
         let client = task_state.twitter_jobs.client().clone();
-        // 全件再タグ付け時は空から語彙を育て、未付与補完時は既存タグを土台にして表記ゆれを抑える
-        let mut running_counts = if force {
-            HashMap::new()
-        } else {
-            collect_twitter_tag_counts_map(&task_state.content_dir, &configured_handles)
-        };
 
-        for path in targets {
-            if task_state.twitter_jobs.current_epoch() != epoch {
-                break;
-            }
-            let Ok(md) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let title = extract_title(&md).unwrap_or_default();
-            let prose = extract_twitter_diary_prose_full(&md);
-            if prose.is_empty() {
-                continue;
-            }
-
-            let existing_tags_text = format_existing_tags_prompt_list(&running_counts);
-            let _permit = tokio::select! {
-                _ = cancel_rx.changed() => break,
-                res = task_state.twitter_jobs.semaphore.acquire() => match res {
-                    Ok(p) => p,
-                    Err(_) => break,
+        if force {
+            // Pass 1: 既存タグを一切見せずに各日の固有トピックを独立抽出する（初期バイアス防止）
+            let mut extracted: Vec<(PathBuf, String, Vec<String>)> = Vec::new();
+            let mut raw_counts: HashMap<String, (String, usize)> = HashMap::new();
+            for path in targets {
+                if task_state.twitter_jobs.current_epoch() != epoch {
+                    return;
                 }
-            };
-            let res = tokio::select! {
-                _ = cancel_rx.changed() => break,
-                r = request_openkodo_tags_for_diary(&client, &base_url, api_key, &model, &title, &prose, &existing_tags_text) => r,
-            };
-            match res {
-                Ok(tags) => {
-                    record_tags_into_counts(&mut running_counts, &tags);
-                    let updated = if force {
-                        replace_ai_tags_in_diary_markdown(&md, &tags)
-                    } else {
-                        merge_tags_into_diary_markdown(&md, &configured_handles, &tags)
-                    };
-                    if let Err(err) = write_atomic(&path, updated.as_bytes()) {
-                        eprintln!("[twitter-diary] tag backfill write failed {:?}: {err}", path);
+                let Ok(md) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let title = extract_title(&md).unwrap_or_default();
+                let prose = extract_twitter_diary_prose_full(&md);
+                if prose.is_empty() {
+                    continue;
+                }
+                let _permit = tokio::select! {
+                    _ = cancel_rx.changed() => return,
+                    res = task_state.twitter_jobs.semaphore.acquire() => match res {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    }
+                };
+                let res = tokio::select! {
+                    _ = cancel_rx.changed() => return,
+                    r = request_openkodo_tags_for_diary(&client, &base_url, api_key, &model, &title, &prose, "") => r,
+                };
+                match res {
+                    Ok(tags) => {
+                        record_tags_into_counts(&mut raw_counts, &tags);
+                        extracted.push((path, md, tags));
+                    }
+                    Err(err) => {
+                        eprintln!("[twitter-diary] tag pass1 failed {:?}: {err}", path);
                     }
                 }
-                Err(err) => {
-                    eprintln!("[twitter-diary] tag backfill failed {:?}: {err}", path);
+            }
+            if task_state.twitter_jobs.current_epoch() != epoch || extracted.is_empty() {
+                return;
+            }
+            // Pass 2: 集まった生タグを 1 回の名寄せ呼び出しで表記ゆれだけ統合する（失敗時は Pass 1 の生タグをそのまま採用）
+            let merge_map = {
+                let _permit = tokio::select! {
+                    _ = cancel_rx.changed() => return,
+                    res = task_state.twitter_jobs.semaphore.acquire() => match res {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    }
+                };
+                let res = tokio::select! {
+                    _ = cancel_rx.changed() => return,
+                    r = request_openkodo_tag_merge_map(&client, &base_url, api_key, &model, &raw_counts) => r,
+                };
+                match res {
+                    Ok(m) => m,
+                    Err(err) => {
+                        eprintln!("[twitter-diary] tag merge pass2 failed (keeping raw tags): {err}");
+                        HashMap::new()
+                    }
+                }
+            };
+            for (path, md, raw_tags) in extracted {
+                let final_tags = apply_tag_merge_map(&raw_tags, &merge_map);
+                let updated = replace_ai_tags_in_diary_markdown(&md, &final_tags);
+                if let Err(err) = write_atomic(&path, updated.as_bytes()) {
+                    eprintln!("[twitter-diary] tag backfill write failed {:?}: {err}", path);
+                }
+            }
+        } else {
+            let mut running_counts =
+                collect_twitter_tag_counts_map(&task_state.content_dir, &configured_handles);
+            for path in targets {
+                if task_state.twitter_jobs.current_epoch() != epoch {
+                    break;
+                }
+                let Ok(md) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let title = extract_title(&md).unwrap_or_default();
+                let prose = extract_twitter_diary_prose_full(&md);
+                if prose.is_empty() {
+                    continue;
+                }
+                let existing_tags_text = format_existing_tags_prompt_list(&running_counts);
+                let _permit = tokio::select! {
+                    _ = cancel_rx.changed() => break,
+                    res = task_state.twitter_jobs.semaphore.acquire() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                };
+                let res = tokio::select! {
+                    _ = cancel_rx.changed() => break,
+                    r = request_openkodo_tags_for_diary(&client, &base_url, api_key, &model, &title, &prose, &existing_tags_text) => r,
+                };
+                match res {
+                    Ok(tags) => {
+                        record_tags_into_counts(&mut running_counts, &tags);
+                        let updated = merge_tags_into_diary_markdown(&md, &configured_handles, &tags);
+                        if let Err(err) = write_atomic(&path, updated.as_bytes()) {
+                            eprintln!("[twitter-diary] tag backfill write failed {:?}: {err}", path);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[twitter-diary] tag backfill failed {:?}: {err}", path);
+                    }
                 }
             }
         }
@@ -3581,9 +3784,9 @@ fn render_twitter_admin_page(
          <form class=\"cms-form\" method=\"post\" action=\"/_admin/twitter/backfill-tags\">\n\
          <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
          <p>AI タグ未付与の過去 Twitter 日記: <strong>{tagless_count}</strong> / 全 {total_diary_count} 件</p>\n\
-         <p><label class=\"check-label\"><input type=\"checkbox\" name=\"force\" value=\"1\"> 既にある AI タグも既存語彙なしで統一して付け直す（全件再タグ付け）</label></p>\n\
+         <p><label class=\"check-label\"><input type=\"checkbox\" name=\"force\" value=\"1\"> 既にある AI タグも 2 パス方式で付け直す（全件再タグ付け・初期バイアスなし）</label></p>\n\
          <p><button type=\"submit\"{}>タグ付けを実行（テキストのみ・軽量）</button><br>\n\
-         <small>※ 1 件ずつ処理するたびに既存タグ一覧（件数順・上位 {MAX_EXISTING_TAGS_PROMPT} 個）を参照して再利用を優先するため、1 記事きりの重複タグが増えにくくなります。</small></p>\n\
+         <small>※ 全件再タグ付けは「①既存タグを見ずに各日の固有タグを独立抽出 → ②1 回の名寄せで表記ゆれのみ統合」します。通常の未付与補完・毎日生成では件数を隠した辞書順タグ一覧（上位 {MAX_EXISTING_TAGS_PROMPT} 個）を表記ゆれ統一用にだけ参照します。</small></p>\n\
          </form>\n",
         escape_html(&session.csrf_token),
         escape_html(&memory.content),
