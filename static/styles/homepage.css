@@ -536,32 +536,31 @@ div.right {
 	text-align: right;
 }
 
-/* コメント欄（2000年代風シンプル枠線＋最大1段ネスト返信） */
+/* コメント欄（2000年代風・枠線なしの区切り線スタイル＋最大1段ネスト返信） */
 section.comments-section {
-	margin-top: 1.4em;
-	padding-top: 0.4em;
-	border-top: 1px solid #99d;
+	margin-top: 1.6em;
+}
+p.comments-empty {
+	margin: 0.4em 0.4em 0.8em;
 }
 div.comment-item {
-	border: 1px solid #99d;
-	background-color: #fafaff;
-	padding: 0.35em 0.65em;
-	margin: 0.45em 0;
+	border: none;
+	border-bottom: 1px dotted #99d;
+	background-color: transparent;
+	padding: 0.5em 0.4em;
+	margin: 0;
 }
 div.comment-item.comment-ai {
-	background-color: #eef;
-	border-color: #77c;
+	background-color: #f6f6ff;
 }
 div.comment-replies {
-	margin-left: 1.6em;
-	padding-left: 0.7em;
-	border-left: 2px solid #99d;
+	margin: 0 0 0.2em 1.8em;
+	padding-left: 0.65em;
+	border-left: 2px solid #ccd;
 }
 div.comment-meta {
-	font-size: 0.85em;
+	font-size: 0.88em;
 	color: #336;
-	border-bottom: 1px dotted #bbd;
-	padding-bottom: 0.15em;
 	margin-bottom: 0.25em;
 }
 span.comment-id {
@@ -592,20 +591,25 @@ span.comment-date {
 }
 div.comment-reply-ref {
 	font-size: 0.85em;
+	padding-left: 0.5em;
 	margin-bottom: 0.2em;
 }
 div.comment-body {
-	line-height: 1.5;
+	line-height: 1.55;
+	padding-left: 0.5em;
 	word-break: break-word;
 }
 form.comment-form {
-	border: 1px solid #99d;
-	background-color: #f8f8ff;
-	padding: 0.3em 0.6em 0.5em;
-	margin-top: 0.8em;
+	border: none;
+	background-color: transparent;
+	padding: 0;
+	margin-top: 1.2em;
 }
 form.comment-form h3 {
 	margin-top: 0.2em;
+}
+form.comment-form p {
+	margin: 0.45em 0.4em;
 }
 div.comment-hp {
 	display: none;
