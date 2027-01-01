@@ -444,16 +444,40 @@ fn render_tags_html_for(pages: &[PageSummary], scope: SearchScope) -> String {
         SearchScope::Regular => "/search?tag=",
         SearchScope::Twitter => "/search?scope=twitter&tag=",
     };
-    let mut html = String::from("<div class=\"tag-list\">\n");
-    for (tag, count) in counts {
-        html.push_str(&format!(
+    let render_chip = |tag: &str, count: usize| {
+        format!(
             "<a class=\"tag-chip\" href=\"{prefix}{}\">{} ({})</a>\n",
-            url_encode(&tag),
-            escape_html(&tag),
+            url_encode(tag),
+            escape_html(tag),
             count
-        ));
+        )
+    };
+
+    let (frequent, single): (Vec<_>, Vec<_>) = counts.into_iter().partition(|(_, c)| *c >= 2);
+    if frequent.is_empty() {
+        let mut html = String::from("<div class=\"tag-list\">\n");
+        for (tag, count) in single {
+            html.push_str(&render_chip(&tag, count));
+        }
+        html.push_str("</div>\n");
+        return html;
+    }
+
+    let mut html = String::from("<div class=\"tag-list\">\n");
+    for (tag, count) in frequent {
+        html.push_str(&render_chip(&tag, count));
     }
     html.push_str("</div>\n");
+    if !single.is_empty() {
+        html.push_str(&format!(
+            "<details class=\"single-tags-details\">\n<summary>1件だけのタグ（{}個）</summary>\n<div class=\"tag-list\">\n",
+            single.len()
+        ));
+        for (tag, count) in single {
+            html.push_str(&render_chip(&tag, count));
+        }
+        html.push_str("</div>\n</details>\n");
+    }
     html
 }
 
@@ -958,19 +982,38 @@ fn render_search_page_form(params: &SearchParams, all_tags: &[(String, usize)]) 
     if all_tags.is_empty() {
         checks.push_str("<small>（まだタグがありません）</small>");
     } else {
-        for (tag, count) in all_tags {
-            let checked = if params.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
-                " checked"
-            } else {
-                ""
-            };
-            checks.push_str(&format!(
+        let render_check = |tag: &str, count: usize, is_checked: bool| {
+            let checked = if is_checked { " checked" } else { "" };
+            format!(
                 "<label class=\"tag-check\"><input type=\"checkbox\" name=\"tag\" value=\"{}\"{}> {} ({})</label>\n",
                 escape_html(tag),
                 checked,
                 escape_html(tag),
                 count
-            ));
+            )
+        };
+        let (shown, folded): (Vec<_>, Vec<_>) = all_tags.iter().partition(|(tag, count)| {
+            *count >= 2 || params.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+        });
+        if shown.is_empty() {
+            for (tag, count) in folded {
+                checks.push_str(&render_check(tag, *count, false));
+            }
+        } else {
+            for (tag, count) in shown {
+                let is_checked = params.tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
+                checks.push_str(&render_check(tag, *count, is_checked));
+            }
+            if !folded.is_empty() {
+                checks.push_str(&format!(
+                    "<details class=\"single-tags-details\">\n<summary>1件だけのタグ（{}個）</summary>\n",
+                    folded.len()
+                ));
+                for (tag, count) in folded {
+                    checks.push_str(&render_check(tag, *count, false));
+                }
+                checks.push_str("</details>\n");
+            }
         }
     }
 

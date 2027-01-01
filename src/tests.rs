@@ -4447,4 +4447,13 @@ async fn twitter_force_retag_uses_unbiased_two_pass_and_synonym_merge() {
     assert!(!md1.contains("兄弟"));
     assert!(md2.contains("<!-- tags: twitter-diary, 艦これ, 大学生活 -->"));
     assert!(!md2.contains("家族"));
+
+    // 2 件以上のタグは直接表示し、1 件だけのタグは <details> に折りたたむ
+    let (st, tw_idx) = send_get(&app, "/twitter/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let details_pos = tw_idx.find("class=\"single-tags-details\"").unwrap();
+    let uni_pos = tw_idx.find("大学生活 (2)").unwrap();
+    let comiket_pos = tw_idx.find("コミケ (1)").unwrap();
+    assert!(uni_pos < details_pos);
+    assert!(comiket_pos > details_pos);
 }
