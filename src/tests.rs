@@ -3797,3 +3797,162 @@ async fn twitter_archive_import_chunk_and_generate_batch_work() {
     assert_eq!(gen2["queued"], 0);
     assert_eq!(gen2["skipped_up_to_date"], 2);
 }
+
+#[tokio::test]
+async fn twitter_archive_days_skip_scheduler_and_cancel_all_stops_queue() {
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            // キャンセル確認用に意図的に長く待つ
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            axum::Json(serde_json::json!({
+                "choices": [{
+                    "message": { "content": "タイトル: 完了\n\nキャンセルされなかった" }
+                }]
+            }))
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+    let mock_base = format!("http://{mock_addr}/v1");
+
+    let ((app, _guard, content_dir), state) = setup_test_app_with_twitter(
+        true,
+        Some("cancel-token"),
+        Some(&mock_base),
+        Some("cancel-key"),
+    );
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+    let (st, _, _) = send_form_post(
+        &app,
+        "/_admin/twitter",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("enabled", "1"),
+            ("handles", "acct_a"),
+            ("cutoff_hour", "7"),
+            ("openkodo_model", "deepseek-v4.1-flash-1214"),
+            ("extra_prompt", ""),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+
+    // 1. アーカイブ由来のみの過去日 (2026-10-01) はスケジューラ対象外、拡張由来を含む日 (2026-10-02) は対象
+    let import_req = Request::builder()
+        .method("POST")
+        .uri("/_admin/twitter/import-chunk")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, &cookie)
+        .body(Body::from(
+            serde_json::json!({
+                "csrf_token": csrf,
+                "source_label": "archive",
+                "tweets": [
+                    {
+                        "id": "2001",
+                        "handle": "acct_a",
+                        "text": "アーカイブのみ",
+                        "created_at": "2026-10-01T10:00:00+09:00",
+                        "media_urls": []
+                    },
+                    {
+                        "id": "2002",
+                        "handle": "acct_a",
+                        "text": "アーカイブ混在",
+                        "created_at": "2026-10-02T10:00:00+09:00",
+                        "media_urls": []
+                    }
+                ]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (st, _, _) = send_request(&app, import_req).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let live_req = Request::builder()
+        .method("POST")
+        .uri("/_api/twitter/ingest")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer cancel-token")
+        .body(Body::from(
+            serde_json::json!({
+                "browser": "edge",
+                "tweets": [{
+                    "id": "2003",
+                    "handle": "acct_a",
+                    "text": "通常の拡張収集",
+                    "created_at": "2026-10-02T12:00:00+09:00",
+                    "media_urls": []
+                }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (st, _, _) = send_request(&app, live_req).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let now_utc = chrono::DateTime::parse_from_rfc3339("2026-10-10T12:00:00+09:00")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let due = find_due_unsummarized_days(&state.twitter_inbox.snapshot(), 7, now_utc);
+    assert_eq!(due, vec!["2026-10-02".to_string()]);
+
+    let (st, admin_html) = send_get(&app, "/_admin/twitter", Some(&cookie)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(admin_html.contains("未要約（アーカイブ・手動生成待ち）"));
+    assert!(admin_html.contains("未要約（自動実行待ち）"));
+
+    // 2. 手動投入後に「キュー全停止」ボタンで即座にキャンセルされる（CSRF / 認証ガード付き）
+    let batch_req = Request::builder()
+        .method("POST")
+        .uri("/_admin/twitter/generate-batch")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, &cookie)
+        .body(Body::from(
+            serde_json::json!({
+                "csrf_token": csrf,
+                "days": ["2026-10-01", "2026-10-02"]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (st, _, _) = send_request(&app, batch_req).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(state.twitter_jobs.snapshot_active().len(), 2);
+
+    let (st, active_html) = send_get(&app, "/_admin/twitter", Some(&cookie)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(active_html.contains("/_admin/twitter/cancel-all"));
+    assert!(active_html.contains("キュー全停止"));
+
+    let (st, _, _) = send_form_post(
+        &app,
+        "/_admin/twitter/cancel-all",
+        Some(&cookie),
+        &[("csrf_token", "bad")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(state.twitter_jobs.snapshot_active().len(), 2);
+
+    let (st, headers, _) = send_form_post(
+        &app,
+        "/_admin/twitter/cancel-all",
+        Some(&cookie),
+        &[("csrf_token", &csrf)],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/_admin/twitter?cancelled=2");
+    assert!(state.twitter_jobs.snapshot_active().is_empty());
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!content_dir.join("twitter/2026-10-01.md").exists());
+    assert!(!content_dir.join("twitter/2026-10-02.md").exists());
+}

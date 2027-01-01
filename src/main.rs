@@ -224,6 +224,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/_admin/twitter/generate-batch",
             post(twitter::post_generate_twitter_batch),
         )
+        .route(
+            "/_admin/twitter/cancel-all",
+            post(twitter::post_cancel_all_twitter_jobs),
+        )
         // コメント投稿・管理
         .route("/_comments/post", post(comments::post_submit_comment))
         .route("/_admin/comments", get(comments::show_comments_admin))

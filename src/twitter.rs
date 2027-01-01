@@ -163,17 +163,20 @@ pub struct TwitterJobQueue {
     pub(crate) semaphore: Arc<tokio::sync::Semaphore>,
     max_concurrency: usize,
     client: reqwest::Client,
-    active: std::sync::Mutex<BTreeMap<String, TwitterJobState>>,
+    active: std::sync::Mutex<BTreeMap<String, (TwitterJobState, u64)>>,
+    cancel_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl TwitterJobQueue {
     pub fn new(max_concurrency: usize) -> Self {
         let clamped = max_concurrency.clamp(1, MAX_OPENKODO_CONCURRENCY);
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(0u64);
         Self {
             semaphore: Arc::new(tokio::sync::Semaphore::new(clamped)),
             max_concurrency: clamped,
             client: reqwest::Client::new(),
             active: std::sync::Mutex::new(BTreeMap::new()),
+            cancel_tx,
         }
     }
 
@@ -185,53 +188,83 @@ impl TwitterJobQueue {
         &self.client
     }
 
+    pub fn current_epoch(&self) -> u64 {
+        *self.cancel_tx.borrow()
+    }
+
+    pub fn subscribe_cancel(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.cancel_tx.subscribe()
+    }
+
     pub fn snapshot_active(&self) -> BTreeMap<String, TwitterJobState> {
         self.active
             .lock()
             .expect("twitter_jobs active mutex poisoned")
-            .clone()
+            .iter()
+            .map(|(k, (st, _))| (k.clone(), *st))
+            .collect()
     }
 
-    fn try_claim(&self, day: &str, initial_state: TwitterJobState) -> bool {
+    /// 待機中・実行中の全ジョブを即座にキャンセルし、解除した件数を返す。
+    /// 世代番号 (`epoch`) を進めることで、キャンセル直後に再投入した同日ジョブを古いタスクが消さないようにする。
+    pub fn cancel_all(&self) -> usize {
+        let mut guard = self
+            .active
+            .lock()
+            .expect("twitter_jobs active mutex poisoned");
+        let next = self.cancel_tx.borrow().wrapping_add(1);
+        let _ = self.cancel_tx.send(next);
+        let cleared = guard.len();
+        guard.clear();
+        cleared
+    }
+
+    fn try_claim(&self, day: &str, initial_state: TwitterJobState) -> Option<u64> {
         let mut guard = self
             .active
             .lock()
             .expect("twitter_jobs active mutex poisoned");
         if guard.contains_key(day) {
-            return false;
+            return None;
         }
-        guard.insert(day.to_string(), initial_state);
-        true
+        let epoch = *self.cancel_tx.borrow();
+        guard.insert(day.to_string(), (initial_state, epoch));
+        Some(epoch)
     }
 
-    fn set_state(&self, day: &str, next_state: TwitterJobState) {
+    fn set_state(&self, day: &str, epoch: u64, next_state: TwitterJobState) {
         let mut guard = self
             .active
             .lock()
             .expect("twitter_jobs active mutex poisoned");
-        if guard.contains_key(day) {
-            guard.insert(day.to_string(), next_state);
+        if let Some(entry) = guard.get_mut(day)
+            && entry.1 == epoch
+        {
+            entry.0 = next_state;
         }
     }
 
-    fn release(&self, day: &str) {
+    fn release(&self, day: &str, epoch: u64) {
         let mut guard = self
             .active
             .lock()
             .expect("twitter_jobs active mutex poisoned");
-        guard.remove(day);
+        if guard.get(day).is_some_and(|entry| entry.1 == epoch) {
+            guard.remove(day);
+        }
     }
 }
 
-/// Drop 時（パニックや早期リターン時を含む）に必ず `active` から対象日を取り除く RAII ガード。
+/// Drop 時（パニックや早期リターン時を含む）に必ず `active` から同一世代の対象日を取り除く RAII ガード。
 struct JobActiveGuard {
     state: Arc<AppState>,
     day: String,
+    epoch: u64,
 }
 
 impl Drop for JobActiveGuard {
     fn drop(&mut self) {
-        self.state.twitter_jobs.release(&self.day);
+        self.state.twitter_jobs.release(&self.day, self.epoch);
     }
 }
 
@@ -517,7 +550,17 @@ pub fn group_tweets_by_day(
     map
 }
 
+/// 全ツイートが `tweets.js` アーカイブ取り込み由来 (`source_browser == "archive"`) の日か判定する。
+/// アーカイブのみで構成される過去日は、意図しない大量 API 課金を防ぐため自動スケジューラの対象外にする。
+pub fn is_archive_only_day(items: &[TweetItem]) -> bool {
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|t| t.source_browser.as_deref() == Some("archive"))
+}
+
 /// 現在の時刻・区切り時刻において、締切を過ぎていてまだ最新件数で要約されていない日の一覧（昇順）を返す。
+/// アーカイブ取り込みのみの日は自動スケジューラから除外する（手動・期間指定生成からのみ実行）。
 pub fn find_due_unsummarized_days(
     inbox: &TwitterInboxData,
     cutoff_hour: u8,
@@ -528,7 +571,7 @@ pub fn find_due_unsummarized_days(
     let mut due = Vec::new();
 
     for (day_str, items) in grouped {
-        if items.is_empty() {
+        if items.is_empty() || is_archive_only_day(&items) {
             continue;
         }
         let Ok(day) = NaiveDate::parse_from_str(&day_str, "%Y-%m-%d") else {
@@ -1952,23 +1995,36 @@ pub fn enqueue_twitter_day(state: Arc<AppState>, day_str: &str) -> Result<bool, 
         return Err(format!("{day_str} のツイートが 0 件のためスキップしました。"));
     }
 
-    if !state.twitter_jobs.try_claim(day_str, TwitterJobState::Queued) {
+    let Some(epoch) = state.twitter_jobs.try_claim(day_str, TwitterJobState::Queued) else {
         return Ok(false);
-    }
+    };
+    let mut cancel_rx = state.twitter_jobs.subscribe_cancel();
 
     let day = day_str.to_string();
     tokio::spawn(async move {
         let _guard = JobActiveGuard {
             state: Arc::clone(&state),
             day: day.clone(),
+            epoch,
         };
-        let Ok(_permit) = state.twitter_jobs.semaphore.acquire().await else {
+        let _permit = tokio::select! {
+            _ = cancel_rx.changed() => return,
+            res = state.twitter_jobs.semaphore.acquire() => match res {
+                Ok(p) => p,
+                Err(_) => return,
+            }
+        };
+        if state.twitter_jobs.current_epoch() != epoch {
             return;
+        }
+        state
+            .twitter_jobs
+            .set_state(&day, epoch, TwitterJobState::Running);
+        let outcome = tokio::select! {
+            _ = cancel_rx.changed() => return,
+            res = summarize_and_write_day_with_permit(&state, state.twitter_jobs.client(), &day) => res,
         };
-        state.twitter_jobs.set_state(&day, TwitterJobState::Running);
-        if let Err(err) =
-            summarize_and_write_day_with_permit(&state, state.twitter_jobs.client(), &day).await
-        {
+        if let Err(err) = outcome {
             eprintln!("[twitter-diary] manual/queued summarize failed for {day}: {err}");
             state.twitter_inbox.record_error(format!("{day}: {err}"));
         }
@@ -1999,14 +2055,21 @@ pub async fn process_due_twitter_days(
         return 0;
     }
 
+    let mut cancel_rx = state.twitter_jobs.subscribe_cancel();
     let due_days = find_due_unsummarized_days(&inbox, cfg.cutoff_hour, now_utc);
     let mut processed = 0usize;
     for day in due_days {
-        if !state.twitter_jobs.try_claim(&day, TwitterJobState::Running) {
+        let Some(epoch) = state.twitter_jobs.try_claim(&day, TwitterJobState::Running) else {
             continue;
-        }
-        let res = summarize_and_write_day(state, client, &day).await;
-        state.twitter_jobs.release(&day);
+        };
+        let res = tokio::select! {
+            _ = cancel_rx.changed() => {
+                state.twitter_jobs.release(&day, epoch);
+                break;
+            }
+            r = summarize_and_write_day(state, client, &day) => r,
+        };
+        state.twitter_jobs.release(&day, epoch);
         match res {
             Ok(_) => processed += 1,
             Err(err) => {
@@ -2043,6 +2106,7 @@ pub struct TwitterAdminQuery {
     pub generated: Option<String>,
     pub queued: Option<String>,
     pub already: Option<String>,
+    pub cancelled: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2093,6 +2157,11 @@ pub async fn show_twitter_admin(
         Some((
             "ok",
             format!("{day} は現在すでに待機中または生成中です。"),
+        ))
+    } else if let Some(ref count) = query.cancelled {
+        Some((
+            "ok",
+            format!("バックグラウンド生成キューを全停止しました（解除: {count} 件）。"),
         ))
     } else {
         query.generated.as_ref().map(|day| {
@@ -2459,6 +2528,35 @@ pub async fn post_generate_twitter_batch(
         }),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CancelAllJobsForm {
+    csrf_token: String,
+}
+
+/// `POST /_admin/twitter/cancel-all` — 待機中・実行中の Twitter 日記生成キューをすべて停止する。
+pub async fn post_cancel_all_twitter_jobs(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    axum::extract::Form(form): axum::extract::Form<CancelAllJobsForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::FORBIDDEN,
+            "CSRF エラー",
+            "不正なリクエスト（CSRF トークン不一致）です。",
+        );
+    }
+
+    let cleared = state.twitter_jobs.cancel_all();
+    Redirect::to(&format!("/_admin/twitter?cancelled={cleared}")).into_response()
 }
 
 fn render_twitter_admin_page(
@@ -2921,10 +3019,15 @@ fn render_twitter_admin_page(
     body.push_str("<h3>日別まとめステータス・手動生成</h3>\n");
     if !active_jobs.is_empty() {
         body.push_str(&format!(
-            "<div class=\"notice\">バックグラウンド生成を実行中です（処理中／順番待ち: <strong>{}</strong> 件・最大 {} 並列）。5 秒後に自動で画面を更新します…</div>\n\
+            "<div class=\"notice\">バックグラウンド生成を実行中です（処理中／順番待ち: <strong>{}</strong> 件・最大 {} 並列）。5 秒後に自動で画面を更新します… \
+             <form class=\"inline-form\" method=\"post\" action=\"/_admin/twitter/cancel-all\">\n\
+               <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
+               <button type=\"submit\">キュー全停止</button>\n\
+             </form></div>\n\
              <script>setTimeout(function(){{ if (!window.__iswtImporting) window.location.replace(\"/_admin/twitter\"); }}, 5000);</script>\n",
             active_jobs.len(),
             state.twitter_jobs.max_concurrency(),
+            escape_html(&session.csrf_token),
         ));
     }
     if grouped.is_empty() {
@@ -2968,6 +3071,8 @@ fn render_twitter_admin_page(
                 )
             } else if day >= active_day {
                 "収集中（締切前）".to_string()
+            } else if is_archive_only_day(items) {
+                "未要約（アーカイブ・手動生成待ち）".to_string()
             } else {
                 "未要約（自動実行待ち）".to_string()
             };
