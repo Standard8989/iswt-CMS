@@ -303,7 +303,7 @@ impl CommentsState {
                 .ok_or_else(|| "返信先のコメントが見つかりませんでした。".to_string())?;
             // レスバで何段も深くなるのを防ぐため、子コメントへの返信も常にルート直下（1 段目）へ揃える。
             let root_id = target.parent_id.unwrap_or(target.id);
-            let label = format_author_plain(&target.author, target.trip.as_deref(), target.is_admin_cap);
+            let label = format_comment_author_plain(target);
             (Some(root_id), Some(target.id), Some(label))
         } else {
             (None, None, None)
@@ -507,6 +507,14 @@ pub fn format_author_plain(author: &str, trip: Option<&str>, is_admin_cap: bool)
         format!("{author} ◆{t}")
     } else {
         author.to_string()
+    }
+}
+
+pub fn format_comment_author_plain(comment: &CommentItem) -> String {
+    if comment.is_ai_reply {
+        format!("{} ★AI", comment.author)
+    } else {
+        format_author_plain(&comment.author, comment.trip.as_deref(), comment.is_admin_cap)
     }
 }
 
@@ -768,10 +776,9 @@ async fn generate_and_post_yui_reply(
         .take(MAX_THREAD_CONTEXT_MESSAGES)
         .collect();
     for c in recent_thread.into_iter().rev() {
-        let tag = if c.is_ai_reply { " [ゆい]" } else { "" };
-        let label = format_author_plain(&c.author, c.trip.as_deref(), c.is_admin_cap);
+        let label = format_comment_author_plain(c);
         thread_lines.push(format!(
-            "- #{} {label}{tag}: {}",
+            "- #{} {label}: {}",
             c.id,
             truncate_chars(&c.body.replace('\n', " "), 200)
         ));
@@ -901,11 +908,7 @@ pub async fn send_comment_notification_email(
         .map_err(|e| format!("invalid SMTP_TO: {e}"))?;
 
     let safe_title = sanitize_header_line(page_title);
-    let safe_author = sanitize_header_line(&format_author_plain(
-        &comment.author,
-        comment.trip.as_deref(),
-        comment.is_admin_cap,
-    ));
+    let safe_author = sanitize_header_line(&format_comment_author_plain(comment));
     let subject = format!("[iswt-CMS] 新しいコメント: {safe_title}");
     let url = format!("{}#comment-{}", page_public_url(cfg, &comment.slug), comment.id);
     let admin_url = match cfg.site_base_url {
@@ -1127,15 +1130,12 @@ fn render_single_comment_html(
     };
     let trip_or_cap_html = if comment.is_admin_cap {
         " <span class=\"comment-cap\">★管理者</span>".to_string()
+    } else if comment.is_ai_reply {
+        " <span class=\"comment-ai-badge\">★AI</span>".to_string()
     } else if let Some(ref t) = comment.trip {
         format!(" <span class=\"comment-trip\">◆{}</span>", escape_html(t))
     } else {
         String::new()
-    };
-    let ai_badge = if comment.is_ai_reply {
-        " <span class=\"comment-ai-badge\">[AI自動返信]</span>"
-    } else {
-        ""
     };
     let reply_anchor = if is_reply
         && let (Some(rid), Some(ra)) = (comment.reply_to_id, comment.reply_to_author.as_deref())
@@ -1169,7 +1169,7 @@ fn render_single_comment_html(
         "<div id=\"comment-{}\" class=\"{cls}\">\n\
          <div class=\"comment-meta\">\n\
          <span class=\"comment-id\">#{}</span>\n\
-         <strong class=\"comment-author\">{}</strong>{trip_or_cap_html}{ai_badge}\n\
+         <strong class=\"comment-author\">{}</strong>{trip_or_cap_html}\n\
          <span class=\"comment-date\">{}</span>\n\
          <button type=\"button\" class=\"link-btn comment-reply-btn\" data-id=\"{}\" data-author=\"{}\">返信</button>{admin_delete}\n\
          </div>\n\
@@ -1387,14 +1387,13 @@ pub async fn show_comments_admin(
                 Some(rid) => format!(" <small>(&gt;&gt;#{rid})</small>"),
                 None => String::new(),
             };
-            let ai_tag = if c.is_ai_reply { " <small>[AI]</small>" } else { "" };
-            let author_label = format_author_plain(&c.author, c.trip.as_deref(), c.is_admin_cap);
+            let author_label = format_comment_author_plain(c);
             let preview = truncate_chars(&c.body.replace('\n', " "), 90);
             body.push_str(&format!(
                 "<tr>\n\
                  <td><code>#{}</code>{reply_tag}</td>\n\
                  <td><a href=\"/{}.html#comment-{}\">{}</a></td>\n\
-                 <td>{}{ai_tag}<br><small>{}</small></td>\n\
+                 <td>{}<br><small>{}</small></td>\n\
                  <td>{}</td>\n\
                  <td>\n\
                    <form class=\"inline-form\" method=\"post\" action=\"/_admin/comments/delete\">\n\

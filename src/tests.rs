@@ -3054,6 +3054,30 @@ async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
     assert_eq!(tw_comments[1].parent_id, Some(tw_comments[0].id));
     assert!(tw_comments[1].body.contains("バケツプリン"));
 
+    // ゆい自動返信は `ゆい ★AI` として表示され、なりすまし入力 `ゆい★AI` は `ゆい☆AI` になる
+    let (status, tw_html) = send_get(&app, "/twitter/2026-12-28.html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(tw_html.contains("<strong class=\"comment-author\">ゆい</strong> <span class=\"comment-ai-badge\">★AI</span>"));
+    assert!(!tw_html.contains("[AI自動返信]"));
+    let yui_id = tw_comments[1].id;
+    let (st, _, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "203.0.113.21",
+        &[
+            ("slug", "twitter/2026-12-28"),
+            ("parent_id", &yui_id.to_string()),
+            ("author", "ゆい★AI"),
+            ("body", "ゆいに返信テスト"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let (status, tw_html_after) = send_get(&app, "/twitter/2026-12-28.html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(tw_html_after.contains(&format!("&gt;&gt;#{yui_id} ゆい ★AI")));
+    assert!(tw_html_after.contains("ゆい☆AI"));
+
     // 5. 通常日記以外へのコメントに対する SMTP 通知メール（ヘッダインジェクション除去確認付き）
     let smtp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let smtp_addr = smtp_listener.local_addr().unwrap();
