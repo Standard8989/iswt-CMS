@@ -184,8 +184,18 @@ pub struct CommentItem {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlockedSpamEntry {
+    /// 再承認・削除用の識別子（旧データで `0` の場合は読込時に自動採番）。
+    #[serde(default)]
+    pub id: u64,
     pub slug: String,
+    #[serde(default)]
+    pub parent_id: Option<u64>,
     pub author: String,
+    #[serde(default)]
+    pub trip: Option<String>,
+    /// 再承認時に元の全文を復元できるよう本文全文を保持する（旧データは空のため `preview` を代用）。
+    #[serde(default)]
+    pub body: String,
     pub preview: String,
     pub reason: String,
     pub blocked_at: String,
@@ -200,6 +210,8 @@ pub struct CommentsData {
     pub next_id: u64,
     /// 記事 (`slug`) ごとの次回コメント番号（削除後も同一記事内で番号を再利用しない）。
     pub next_id_by_slug: BTreeMap<String, u64>,
+    /// スパムブロック履歴の次回識別子。
+    pub next_spam_id: u64,
     /// 管理者キャップ (`★管理者`) 判定用の SHA-256 hex ハッシュ（生キーは保存しない）。
     pub admin_trip_sha256: Option<String>,
     pub by_slug: BTreeMap<String, Vec<CommentItem>>,
@@ -222,6 +234,16 @@ impl CommentsState {
             .unwrap_or_default();
         if data.next_id == 0 {
             data.next_id = 1;
+        }
+        let max_spam = data.blocked_spam.iter().map(|b| b.id).max().unwrap_or(0);
+        if data.next_spam_id <= max_spam {
+            data.next_spam_id = max_spam + 1;
+        }
+        for entry in data.blocked_spam.iter_mut().rev() {
+            if entry.id == 0 {
+                entry.id = data.next_spam_id;
+                data.next_spam_id += 1;
+            }
         }
         let env_admin_trip_sha256 = env_non_empty("ISWT_ADMIN_TRIP_KEY").map(|k| hash_trip_key(&k));
         Self {
@@ -369,20 +391,29 @@ impl CommentsState {
         Ok(removed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_blocked_spam(
         &self,
         slug: &str,
+        parent_id: Option<u64>,
         author: &str,
+        trip: Option<String>,
         body: &str,
         reason: &str,
         author_ip: Option<String>,
     ) {
         let mut guard = self.inner.lock().expect("comments mutex poisoned");
+        let id = guard.next_spam_id.max(1);
+        guard.next_spam_id = id + 1;
         guard.blocked_spam.insert(
             0,
             BlockedSpamEntry {
+                id,
                 slug: slug.to_string(),
+                parent_id,
                 author: author.to_string(),
+                trip,
+                body: truncate_chars(body, MAX_BODY_CHARS),
                 preview: truncate_chars(&body.replace('\n', " "), 120),
                 reason: truncate_chars(reason, 120),
                 blocked_at: Utc::now().with_timezone(&jst_offset()).to_rfc3339(),
@@ -391,6 +422,81 @@ impl CommentsState {
         );
         guard.blocked_spam.truncate(MAX_BLOCKED_SPAM_LOG);
         let _ = self.persist_locked(&guard);
+    }
+
+    /// 誤判定でブロックされたスパム履歴を管理者の判断で公開コメントとして復元・承認する。
+    pub fn approve_blocked_spam(&self, spam_id: u64) -> Result<CommentItem, String> {
+        let mut guard = self.inner.lock().expect("comments mutex poisoned");
+        let Some(pos) = guard.blocked_spam.iter().position(|b| b.id == spam_id) else {
+            return Err("対象のスパム履歴が見つかりませんでした。".to_string());
+        };
+        let entry = guard.blocked_spam.remove(pos);
+        let body = if entry.body.trim().is_empty() {
+            entry.preview.clone()
+        } else {
+            entry.body.clone()
+        };
+
+        // 返信先が既に削除されていた場合はルートコメントとして安全に復元する
+        let (parent_id, reply_to_id, reply_to_author) = if let Some(target_id) = entry.parent_id {
+            if let Some(target) = guard
+                .by_slug
+                .get(&entry.slug)
+                .and_then(|list| list.iter().find(|c| c.id == target_id))
+            {
+                let root_id = target.parent_id.unwrap_or(target.id);
+                let label = format_comment_author_plain(target);
+                (Some(root_id), Some(target.id), Some(label))
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
+
+        let next_from_map = guard.next_id_by_slug.get(&entry.slug).copied().unwrap_or(1);
+        let next_from_existing = guard
+            .by_slug
+            .get(&entry.slug)
+            .and_then(|list| list.iter().map(|c| c.id).max())
+            .unwrap_or(0)
+            + 1;
+        let id = next_from_map.max(next_from_existing).max(1);
+        guard.next_id_by_slug.insert(entry.slug.clone(), id + 1);
+
+        let item = CommentItem {
+            id,
+            slug: entry.slug.clone(),
+            parent_id,
+            reply_to_id,
+            reply_to_author,
+            author: entry.author,
+            trip: entry.trip,
+            is_admin_cap: false,
+            body,
+            created_at: Utc::now().with_timezone(&jst_offset()).to_rfc3339(),
+            is_ai_reply: false,
+            author_ip: entry.author_ip,
+        };
+        guard
+            .by_slug
+            .entry(entry.slug)
+            .or_default()
+            .push(item.clone());
+        self.persist_locked(&guard)
+            .map_err(|e| format!("コメントの承認保存に失敗しました: {e}"))?;
+        Ok(item)
+    }
+
+    pub fn delete_blocked_spam(&self, spam_id: u64) -> std::io::Result<bool> {
+        let mut guard = self.inner.lock().expect("comments mutex poisoned");
+        let before = guard.blocked_spam.len();
+        guard.blocked_spam.retain(|b| b.id != spam_id);
+        let removed = guard.blocked_spam.len() != before;
+        if removed {
+            self.persist_locked(&guard)?;
+        }
+        Ok(removed)
     }
 
     fn persist_locked(&self, data: &CommentsData) -> std::io::Result<()> {
@@ -1280,10 +1386,13 @@ pub async fn post_submit_comment(
                 .map(|(n, _)| n)
                 .unwrap_or(&form.author),
         );
+        let safe_hp_body = sanitize_comment_body(&form.body);
         state.comments.record_blocked_spam(
             &slug,
+            None,
             &safe_hp_author,
-            &form.body,
+            None,
+            &safe_hp_body,
             "ハニーポット入力",
             Some(client_ip),
         );
@@ -1322,7 +1431,9 @@ pub async fn post_submit_comment(
         if let Some(reason) = check_comment_spam(&state, &author_label, &body).await {
             state.comments.record_blocked_spam(
                 &slug,
-                &author_label,
+                requested_parent_id,
+                &author.name,
+                author.trip,
                 &body,
                 &reason,
                 Some(client_ip),
@@ -1366,6 +1477,8 @@ pub async fn post_submit_comment(
 pub struct CommentsAdminQuery {
     pub deleted: Option<String>,
     pub trip_saved: Option<String>,
+    pub approved: Option<String>,
+    pub spam_deleted: Option<String>,
 }
 
 pub async fn show_comments_admin(
@@ -1421,6 +1534,12 @@ pub async fn show_comments_admin(
     }
     if query.trip_saved.as_deref() == Some("1") {
         body.push_str("<div class=\"notice\">管理者トリップ設定を保存しました。</div>\n");
+    }
+    if query.approved.as_deref() == Some("1") {
+        body.push_str("<div class=\"notice\">スパム履歴のコメントを再承認して公開しました。</div>\n");
+    }
+    if query.spam_deleted.as_deref() == Some("1") {
+        body.push_str("<div class=\"notice\">スパム履歴から 1 件削除しました。</div>\n");
     }
 
     body.push_str(&format!(
@@ -1492,26 +1611,61 @@ pub async fn show_comments_admin(
         body.push_str("</tbody>\n</table>\n");
     }
 
-    body.push_str("<h3>スパムブロック履歴（直近 50 件）</h3>\n");
+    body.push_str("<h3>スパムブロック履歴（直近 50 件・手動再承認可）</h3>\n");
     if data.blocked_spam.is_empty() {
         body.push_str("<p>ブロックされたスパムはありません。</p>\n");
     } else {
-        body.push_str("<ul>\n");
+        body.push_str(
+            "<table>\n<thead><tr><th>日時</th><th>ページ</th><th>投稿者</th><th>IP</th><th>本文・判定理由</th><th>操作</th></tr></thead>\n<tbody>\n",
+        );
         for b in &data.blocked_spam {
-            let ip_tag = match b.author_ip.as_deref() {
-                Some(ip) => format!(" (<code>{}</code>)", escape_html(ip)),
+            let ip_cell = match b.author_ip.as_deref() {
+                Some(ip) => format!("<code>{}</code>", escape_html(ip)),
+                None => "<small>-</small>".to_string(),
+            };
+            let author_label = format_author_plain(&b.author, b.trip.as_deref(), false);
+            let shown_body = if b.body.trim().is_empty() {
+                &b.preview
+            } else {
+                &b.body
+            };
+            let reply_tag = match b.parent_id {
+                Some(pid) => format!("<br><small>(&gt;&gt;#{pid} への返信)</small>"),
                 None => String::new(),
             };
             body.push_str(&format!(
-                "<li><code>{}</code> [{}] <strong>{}</strong>{ip_tag}: {} <small>（理由: {}）</small></li>\n",
+                "<tr>\n\
+                 <td><small>{}</small></td>\n\
+                 <td><a href=\"/{}.html#comments\">{}</a>{reply_tag}</td>\n\
+                 <td>{}</td>\n\
+                 <td>{ip_cell}</td>\n\
+                 <td>{}<br><small>（理由: {}）</small></td>\n\
+                 <td>\n\
+                   <form class=\"inline-form\" method=\"post\" action=\"/_admin/comments/spam/approve\">\n\
+                     <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
+                     <input type=\"hidden\" name=\"id\" value=\"{}\">\n\
+                     <button type=\"submit\">承認して公開</button>\n\
+                   </form>\n\
+                   <form class=\"inline-form\" method=\"post\" action=\"/_admin/comments/spam/delete\">\n\
+                     <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
+                     <input type=\"hidden\" name=\"id\" value=\"{}\">\n\
+                     <button type=\"submit\">履歴削除</button>\n\
+                   </form>\n\
+                 </td>\n\
+                 </tr>\n",
                 escape_html(&format_display_time(&b.blocked_at)),
                 escape_html(&b.slug),
-                escape_html(&b.author),
-                escape_html(&b.preview),
+                escape_html(&b.slug),
+                escape_html(&author_label),
+                escape_html(&truncate_chars(&shown_body.replace('\n', " "), 180)),
                 escape_html(&b.reason),
+                escape_html(&session.csrf_token),
+                b.id,
+                escape_html(&session.csrf_token),
+                b.id,
             ));
         }
-        body.push_str("</ul>\n");
+        body.push_str("</tbody>\n</table>\n");
     }
     body.push_str("</div>\n");
 
@@ -1605,4 +1759,56 @@ pub async fn post_delete_comment(
         "/_admin/comments?deleted=1".to_string()
     };
     Redirect::to(&dest).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct BlockedSpamActionForm {
+    pub csrf_token: String,
+    pub id: u64,
+}
+
+/// `POST /_admin/comments/spam/approve` — AI / ハニーポットで弾かれたコメントを手動で再承認して公開する。
+pub async fn post_approve_blocked_spam(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Form(form): Form<BlockedSpamActionForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+    let saved = match state.comments.approve_blocked_spam(form.id) {
+        Ok(item) => item,
+        Err(err) => return (StatusCode::NOT_FOUND, err).into_response(),
+    };
+    if is_twitter_diary_slug(&saved.slug) && state.twitter_env.openkodo_api_key.is_some() {
+        spawn_yui_auto_reply(Arc::clone(&state), saved);
+    }
+    Redirect::to("/_admin/comments?approved=1").into_response()
+}
+
+/// `POST /_admin/comments/spam/delete` — スパム履歴から不要なエントリを削除する。
+pub async fn post_delete_blocked_spam(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Form(form): Form<BlockedSpamActionForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+    if let Err(err) = state.comments.delete_blocked_spam(form.id) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to delete blocked spam entry: {err}"),
+        )
+            .into_response();
+    }
+    Redirect::to("/_admin/comments?spam_deleted=1").into_response()
 }

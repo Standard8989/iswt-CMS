@@ -3233,6 +3233,58 @@ async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
     assert!(admin_html.contains("<code>203.0.113.11</code>"));
     assert!(admin_html.contains("<small>AI</small>"));
     assert!(admin_html.contains("カジノ宣伝スパム"));
+    assert!(admin_html.contains("/_admin/comments/spam/approve"));
+    assert!(admin_html.contains("承認して公開"));
+
+    // 誤判定スパムを手動再承認すると公開コメントとして復元され、別履歴は削除できる
+    let spam_entries = state.comments.snapshot().blocked_spam;
+    assert_eq!(spam_entries.len(), 2);
+    let ai_spam_id = spam_entries
+        .iter()
+        .find(|b| b.reason.contains("カジノ"))
+        .unwrap()
+        .id;
+    let hp_spam_id = spam_entries
+        .iter()
+        .find(|b| b.reason.contains("ハニーポット"))
+        .unwrap()
+        .id;
+    let (st, _, _) = send_form_post(
+        &app,
+        "/_admin/comments/spam/approve",
+        Some(&cookie),
+        &[("csrf_token", "bad"), ("id", &ai_spam_id.to_string())],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, hdrs, _) = send_form_post(
+        &app,
+        "/_admin/comments/spam/approve",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("id", &ai_spam_id.to_string())],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/_admin/comments?approved=1");
+    assert!(
+        state
+            .comments
+            .list_for_slug("about")
+            .iter()
+            .any(|c| c.author == "bot" && c.body.contains("casino-bonus.example"))
+    );
+
+    let (st, hdrs, _) = send_form_post(
+        &app,
+        "/_admin/comments/spam/delete",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("id", &hp_spam_id.to_string())],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/_admin/comments?spam_deleted=1");
+    assert!(state.comments.snapshot().blocked_spam.is_empty());
 
     let (status, headers, _) = send_form_post(
         &app,
@@ -3251,7 +3303,10 @@ async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
         headers.get(header::LOCATION).unwrap(),
         "/_admin/comments?deleted=1"
     );
-    assert!(state.comments.list_for_slug("about").is_empty());
+    // ルート #1 とその返信 #2/#3 は削除され、別ルートで再承認した #4 (bot) だけが残る
+    let remaining_about = state.comments.list_for_slug("about");
+    assert_eq!(remaining_about.len(), 1);
+    assert_eq!(remaining_about[0].author, "bot");
 
     // 7. 同一 IP からの連投レート制限
     for i in 0..8 {

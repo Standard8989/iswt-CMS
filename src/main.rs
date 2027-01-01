@@ -258,6 +258,14 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(comments::post_delete_comment),
         )
         .route(
+            "/_admin/comments/spam/approve",
+            post(comments::post_approve_blocked_spam),
+        )
+        .route(
+            "/_admin/comments/spam/delete",
+            post(comments::post_delete_blocked_spam),
+        )
+        .route(
             "/_api/twitter/config",
             get(twitter::api_get_twitter_config).options(twitter::options_api_cors),
         )
