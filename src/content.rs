@@ -221,6 +221,8 @@ pub struct DiaryIndexQuery {
     pub tag: Option<String>,
     pub month: Option<String>,
     pub cal: Option<String>,
+    pub comment: Option<String>,
+    pub comment_err: Option<String>,
 }
 
 // ------------------------------------------------------------------
@@ -235,7 +237,7 @@ pub async fn show_index(
 ) -> Response {
     let session = current_session(&state, &cookies);
     let cal_ym = parse_year_month(cal_q.cal.as_deref());
-    render_markdown_page(&state, session.as_ref(), "index", false, cal_ym).await
+    render_markdown_page(&state, session.as_ref(), "index", false, cal_ym, None, None).await
 }
 
 /// `GET /{*path}` — 個別 Markdown ページ（または `/diary/` 一覧フォールバック）の描画。
@@ -267,7 +269,16 @@ pub async fn show_page(
         return render_twitter_index(&state, session.as_ref(), &query, cal_ym);
     }
 
-    render_markdown_page(&state, session.as_ref(), &slug, true, cal_ym).await
+    render_markdown_page(
+        &state,
+        session.as_ref(),
+        &slug,
+        true,
+        cal_ym,
+        query.comment.as_deref(),
+        query.comment_err.as_deref(),
+    )
+    .await
 }
 
 /// `GET /pagelist`, `GET /pagelist.html` — サイト内ページ一覧の描画（Twitter 日記は専用コーナーへ分離）。
@@ -309,6 +320,8 @@ async fn render_markdown_page(
     slug: &str,
     show_breadcrumbs: bool,
     cal_ym: Option<(i32, u32)>,
+    comment_status: Option<&str>,
+    comment_err: Option<&str>,
 ) -> Response {
     let Some(md_path) = resolve_content_file(&state.content_dir, slug) else {
         return render_not_found(state, session, slug, cal_ym).await;
@@ -339,6 +352,13 @@ async fn render_markdown_page(
 
     let mut content_html = meta_bar;
     content_html.push_str(&render_markdown_with_widgets(&markdown, &ctx));
+    content_html.push_str(&crate::comments::render_comments_section(
+        state,
+        slug,
+        session,
+        comment_status,
+        comment_err,
+    ));
     let dir_key = dir_key_from_content_path(&state.content_dir, &md_path);
 
     render_layout_for_page(

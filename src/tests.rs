@@ -20,6 +20,7 @@ use crate::{
     auth::{AuthState, hash_password, verify_password},
     blog::{eval_query, extract_tags_from_markdown, parse_search_query, parse_tags, url_encode},
     build_app,
+    comments::{CommentsState, SmtpNotifyConfig, SmtpTlsMode, sanitize_header_line, send_comment_notification_email},
     content::{PageSummary, is_valid_diary_date, normalize_slug, normalize_writable_slug},
     counter::{CounterState, base64_encode, render_counter_svg},
     render::{WidgetContext, app_version_label, render_markdown, render_markdown_with_widgets},
@@ -90,6 +91,7 @@ fn setup_test_app_with_twitter(
     let twitter_config = TwitterConfigState::load(root.join("data/twitter_config.json"), &twitter_env);
     let twitter_inbox = TwitterInboxState::load(root.join("data/twitter_inbox.json"));
     let twitter_jobs = TwitterJobQueue::new(twitter_env.openkodo_max_concurrency);
+    let comments = CommentsState::load(root.join("data/comments.json"), SmtpNotifyConfig::default());
 
     let state = Arc::new(AppState {
         author: "standard".to_string(),
@@ -105,6 +107,7 @@ fn setup_test_app_with_twitter(
         twitter_config,
         twitter_inbox,
         twitter_jobs,
+        comments,
     });
 
     ((build_app(Arc::clone(&state)), dir, content_dir), state)
@@ -2833,4 +2836,379 @@ async fn youtube_and_nicovideo_embeds_work_and_block_unsafe_urls() {
     assert_eq!(status, StatusCode::OK);
     assert!(new_html.contains("class='editor-video-input'"));
     assert!(new_html.contains("youtube:URLまたはID"));
+}
+
+async fn send_comment_post_with_ip(
+    app: &Router,
+    cookie: Option<&str>,
+    ip: &str,
+    fields: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let body_str = fields
+        .iter()
+        .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/_comments/post")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("x-real-ip", ip);
+    if let Some(c) = cookie {
+        builder = builder.header(header::COOKIE, c);
+    }
+    send_request(app, builder.body(Body::from(body_str)).unwrap()).await
+}
+
+#[tokio::test]
+async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // 1. ローカルモック OpenKodo（スパム判定＋Twitter 日記向けゆい自動返信）
+    let ai_calls = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let ai_calls_clone = Arc::clone(&ai_calls);
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let calls = Arc::clone(&ai_calls_clone);
+            async move {
+                let sys = payload["messages"][0]["content"].as_str().unwrap_or("").to_string();
+                let usr = payload["messages"][1]["content"].as_str().unwrap_or("").to_string();
+                calls.lock().unwrap().push(payload);
+                if sys.contains("スパム判定器") {
+                    let is_spam = usr.contains("casino-bonus.example");
+                    let reason = if is_spam { "カジノ宣伝スパム" } else { "" };
+                    axum::Json(serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": serde_json::json!({ "is_spam": is_spam, "reason": reason }).to_string()
+                            }
+                        }]
+                    }))
+                } else {
+                    axum::Json(serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": "バケツプリンまで読んでくれてありがと！お兄ちゃん本当に無茶ばっかりなんだから……。"
+                            }
+                        }]
+                    }))
+                }
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+    let mock_base = format!("http://{mock_addr}/v1");
+
+    let ((app, _guard, content_dir), state) = setup_test_app_with_twitter(
+        true,
+        Some("cmt-token"),
+        Some(&mock_base),
+        Some("cmt-openkodo-key"),
+    );
+
+    // Twitter 日記ページを用意
+    fs::create_dir_all(content_dir.join("twitter")).unwrap();
+    fs::write(
+        content_dir.join("twitter/2026-12-28.md"),
+        "# 2026-12-28「バケツプリンの日」\n<!-- tags: twitter-diary -->\n\n## ゆいの日記\n\n今日はお兄ちゃんが朝からバケツプリンを作ってたんだよ！\n\n## ツイートログ\n\n- ダミー\n",
+    )
+    .unwrap();
+
+    // トップページにはコメント欄が出ない
+    let (status, index_html) = send_get(&app, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!index_html.contains("id=\"comments\""));
+
+    // 2. スパム URL は AI 判定で弾かれ、暴言コメントや XSS 文字列はそのまま通してエスケープ表示される
+    let (status, headers, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "203.0.113.10",
+        &[
+            ("slug", "about"),
+            ("author", "bot"),
+            ("body", "Win big at https://casino-bonus.example!"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        "/about.html?comment_err=spam#comment-form"
+    );
+    assert_eq!(state.comments.snapshot().blocked_spam.len(), 1);
+
+    // ハニーポット入力は AI を呼ばず即ブロック
+    let calls_before_hp = ai_calls.lock().unwrap().len();
+    let (status, headers, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "203.0.113.11",
+        &[
+            ("slug", "about"),
+            ("author", "hpbot"),
+            ("body", "hello"),
+            ("website", "https://spam.invalid"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        "/about.html?comment_err=spam#comment-form"
+    );
+    assert_eq!(ai_calls.lock().unwrap().len(), calls_before_hp);
+
+    // 暴言＋HTML タグは弾かれずに通り、完全プレーンテキスト化される
+    let (status, headers, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "203.0.113.12",
+        &[
+            ("slug", "about"),
+            ("author", "通りすがり"),
+            ("body", "ばーか！<script>alert(1)</script>\n2行目"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        "/about.html?comment=ok#comments"
+    );
+
+    // 3. 返信の多段ネストは常に 1 段（ルート #1 直下）へ平坦化される
+    let (status, _, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "203.0.113.13",
+        &[("slug", "about"), ("parent_id", "1"), ("author", "A"), ("body", "返信1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (status, _, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "203.0.113.14",
+        &[("slug", "about"), ("parent_id", "2"), ("author", "B"), ("body", "子への返信でも1段")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let about_comments = state.comments.list_for_slug("about");
+    assert_eq!(about_comments.len(), 3);
+    assert_eq!(about_comments[0].parent_id, None);
+    assert_eq!(about_comments[1].parent_id, Some(1));
+    assert_eq!(about_comments[1].reply_to_id, Some(1));
+    assert_eq!(about_comments[2].parent_id, Some(1));
+    assert_eq!(about_comments[2].reply_to_id, Some(2));
+
+    let (status, about_html) = send_get(&app, "/about.html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(about_html.contains("コメント（3件）"));
+    assert!(!about_html.contains("<script>alert(1)</script>"));
+    assert!(about_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;<br>\n2行目"));
+    assert_eq!(about_html.matches("class=\"comment-replies\"").count(), 1);
+    assert!(about_html.contains("&gt;&gt;#2 A"));
+
+    // 4. Twitter 日記にコメントすると裏でゆいの自動返信が 1 段返信として付く
+    let (status, headers, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "203.0.113.20",
+        &[
+            ("slug", "twitter/2026-12-28"),
+            ("author", "読者"),
+            ("body", "バケツプリン面白そう！"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        "/twitter/2026-12-28.html?comment=ok_ai#comments"
+    );
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if state.comments.list_for_slug("twitter/2026-12-28").len() >= 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for yui auto-reply");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let tw_comments = state.comments.list_for_slug("twitter/2026-12-28");
+    assert_eq!(tw_comments.len(), 2);
+    assert!(!tw_comments[0].is_ai_reply);
+    assert!(tw_comments[1].is_ai_reply);
+    assert_eq!(tw_comments[1].author, "ゆい");
+    assert_eq!(tw_comments[1].parent_id, Some(tw_comments[0].id));
+    assert!(tw_comments[1].body.contains("バケツプリン"));
+
+    // 5. 通常日記以外へのコメントに対する SMTP 通知メール（ヘッダインジェクション除去確認付き）
+    let smtp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_addr = smtp_listener.local_addr().unwrap();
+    let captured_mail = Arc::new(std::sync::Mutex::new(String::new()));
+    let mail_clone = Arc::clone(&captured_mail);
+    tokio::spawn(async move {
+        let Ok((stream, _)) = smtp_listener.accept().await else {
+            return;
+        };
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let _ = w.write_all(b"220 mock.local ESMTP\r\n").await;
+        let mut in_data = false;
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            if in_data {
+                if line == ".\r\n" || line == ".\n" {
+                    in_data = false;
+                    let _ = w.write_all(b"250 OK\r\n").await;
+                } else {
+                    mail_clone.lock().unwrap().push_str(&line);
+                }
+            } else {
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    let _ = w.write_all(b"250-mock.local\r\n250 OK\r\n").await;
+                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                    let _ = w.write_all(b"250 OK\r\n").await;
+                } else if upper.starts_with("DATA") {
+                    in_data = true;
+                    let _ = w.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n").await;
+                } else if upper.starts_with("QUIT") {
+                    let _ = w.write_all(b"221 Bye\r\n").await;
+                    break;
+                } else {
+                    let _ = w.write_all(b"250 OK\r\n").await;
+                }
+            }
+            line.clear();
+        }
+    });
+
+    assert_eq!(sanitize_header_line("abc\r\nBcc: evil@example.com"), "abc Bcc: evil@example.com");
+    let smtp_cfg = SmtpNotifyConfig {
+        host: Some("127.0.0.1".to_string()),
+        port: smtp_addr.port(),
+        user: None,
+        pass: None,
+        from: Some("noreply@example.com".to_string()),
+        to: Some("owner@example.com".to_string()),
+        tls: Some(SmtpTlsMode::Plain),
+        site_base_url: Some("https://standard-dev.uk".to_string()),
+    };
+    send_comment_notification_email(&smtp_cfg, "記事\r\nInjected", &about_comments[0])
+        .await
+        .unwrap();
+    let sent_raw = captured_mail.lock().unwrap().clone();
+    let (mail_headers, mail_body) = sent_raw.split_once("\r\n\r\n").unwrap_or((&sent_raw, ""));
+    let decoded_body = if mail_headers.to_ascii_lowercase().contains("content-transfer-encoding: base64") {
+        let compact: Vec<u8> = mail_body
+            .bytes()
+            .filter(|b| !matches!(b, b'\r' | b'\n' | b' '))
+            .collect();
+        let val = |b: u8| -> Option<u32> {
+            match b {
+                b'A'..=b'Z' => Some((b - b'A') as u32),
+                b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+                b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        };
+        let mut out = Vec::new();
+        for chunk in compact.chunks(4) {
+            let mut bits = 0u32;
+            let mut count = 0usize;
+            for &b in chunk {
+                if b == b'=' {
+                    break;
+                }
+                if let Some(v) = val(b) {
+                    bits = (bits << 6) | v;
+                    count += 1;
+                }
+            }
+            if count >= 2 {
+                let shift = (count - 2) * 6 + 4;
+                out.push(((bits >> shift) & 0xff) as u8);
+            }
+            if count >= 3 {
+                let shift = (count - 3) * 6 + 2;
+                out.push(((bits >> shift) & 0xff) as u8);
+            }
+            if count == 4 {
+                out.push((bits & 0xff) as u8);
+            }
+        }
+        String::from_utf8(out).unwrap()
+    } else {
+        mail_body.to_string()
+    };
+    assert!(decoded_body.contains("https://standard-dev.uk/about.html#comment-1"));
+    assert!(decoded_body.contains("通りすがり"));
+    assert!(mail_headers.contains("noreply@example.com"));
+    assert!(mail_headers.contains("owner@example.com"));
+    assert!(!mail_headers.contains("\r\nInjected:"));
+
+    // 6. 管理画面 /_admin/comments で一覧・スパム履歴確認・ルート削除で返信も削除される
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+    let (status, admin_html) = send_get(&app, "/_admin/comments", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(admin_html.contains("通りすがり"));
+    assert!(admin_html.contains("カジノ宣伝スパム"));
+
+    let (status, headers, _) = send_form_post(
+        &app,
+        "/_admin/comments/delete",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("slug", "about"),
+            ("id", "1"),
+            ("return_to", "/_admin/comments?deleted=1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        "/_admin/comments?deleted=1"
+    );
+    assert!(state.comments.list_for_slug("about").is_empty());
+
+    // 7. 同一 IP からの連投レート制限
+    for i in 0..8 {
+        let (st, hdrs, _) = send_comment_post_with_ip(
+            &app,
+            None,
+            "198.51.100.77",
+            &[("slug", "about"), ("author", "連投"), ("body", &format!("msg {i}"))],
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        assert_eq!(
+            hdrs.get(header::LOCATION).unwrap(),
+            "/about.html?comment=ok#comments"
+        );
+    }
+    let (st, hdrs, _) = send_comment_post_with_ip(
+        &app,
+        None,
+        "198.51.100.77",
+        &[("slug", "about"), ("author", "連投"), ("body", "blocked")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(
+        hdrs.get(header::LOCATION).unwrap(),
+        "/about.html?comment_err=rate#comment-form"
+    );
 }

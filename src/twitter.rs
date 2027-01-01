@@ -160,7 +160,7 @@ pub enum TwitterJobState {
 /// OpenKodo 呼び出しの同時実行数を上限内（既定 3・最大 5）に抑えつつ、
 /// 管理画面から連続で押されてもブラウザをフリーズさせず非同期処理するキュー。
 pub struct TwitterJobQueue {
-    semaphore: Arc<tokio::sync::Semaphore>,
+    pub(crate) semaphore: Arc<tokio::sync::Semaphore>,
     max_concurrency: usize,
     client: reqwest::Client,
     active: std::sync::Mutex<BTreeMap<String, TwitterJobState>>,
@@ -1030,7 +1030,7 @@ pub struct PastDiaryContext {
     pub ungenerated_days: Vec<(String, Vec<String>)>,
 }
 
-fn extract_twitter_diary_prose_full(markdown: &str) -> String {
+pub(crate) fn extract_twitter_diary_prose_full(markdown: &str) -> String {
     let mut in_diary = false;
     let mut lines = Vec::new();
     for line in markdown.lines() {

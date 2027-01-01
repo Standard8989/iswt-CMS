@@ -15,6 +15,7 @@
 
 mod auth;
 mod blog;
+mod comments;
 mod content;
 mod counter;
 mod render;
@@ -45,6 +46,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     auth::AuthState,
+    comments::{CommentsState, SmtpNotifyConfig},
     counter::CounterState,
     site::{SiteConfigState, SiteLayoutState},
     twitter::{TwitterConfigState, TwitterInboxState, TwitterJobQueue, TwitterRuntimeEnv},
@@ -65,6 +67,7 @@ pub struct AppState {
     pub twitter_config: TwitterConfigState,
     pub twitter_inbox: TwitterInboxState,
     pub twitter_jobs: TwitterJobQueue,
+    pub comments: CommentsState,
 }
 
 #[tokio::main]
@@ -127,6 +130,13 @@ async fn main() {
     let twitter_config = TwitterConfigState::load(PathBuf::from("data/twitter_config.json"), &twitter_env);
     let twitter_inbox = TwitterInboxState::load(PathBuf::from("data/twitter_inbox.json"));
     let twitter_jobs = TwitterJobQueue::new(twitter_env.openkodo_max_concurrency);
+    let smtp = SmtpNotifyConfig::load_from_env();
+    if !smtp.is_configured() {
+        eprintln!(
+            "注意: SMTP 通知が未設定です。コメント通知メールを使う場合は SMTP_HOST / SMTP_FROM / SMTP_TO（および SMTP_USER / SMTP_PASS）を設定してね。"
+        );
+    }
+    let comments = CommentsState::load(PathBuf::from("data/comments.json"), smtp);
 
     let state = Arc::new(AppState {
         author: "standard".to_string(),
@@ -142,6 +152,7 @@ async fn main() {
         twitter_config,
         twitter_inbox,
         twitter_jobs,
+        comments,
     });
 
     // バックグラウンドで JST 区切り時刻後の未要約ツイートを自動まとめ生成する
@@ -204,6 +215,13 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/_admin/twitter/generate",
             post(twitter::post_generate_twitter_day),
+        )
+        // コメント投稿・管理
+        .route("/_comments/post", post(comments::post_submit_comment))
+        .route("/_admin/comments", get(comments::show_comments_admin))
+        .route(
+            "/_admin/comments/delete",
+            post(comments::post_delete_comment),
         )
         .route(
             "/_api/twitter/config",
