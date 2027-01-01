@@ -753,6 +753,29 @@ div.credit {
 	font-size: 0.85em;
 }
 
+/* 一覧ページ送り（2000年代風・番号リンク） */
+nav.pagination {
+	margin: 0.7em 0;
+	padding: 0.3em 0;
+	border-top: 1px dotted #99d;
+	border-bottom: 1px dotted #99d;
+	text-align: center;
+	font-size: 0.92em;
+}
+nav.pagination a,
+nav.pagination strong.page-current,
+nav.pagination span.page-gap {
+	margin: 0 0.35em;
+}
+nav.pagination strong.page-current {
+	color: #002;
+	text-decoration: underline;
+}
+nav.pagination small.page-range {
+	color: #557;
+	margin-left: 0.5em;
+}
+
 /* スマホ幅のみ縦並び */
 @media screen and (max-width: 760px) {
 	body {

@@ -221,6 +221,7 @@ pub struct DiaryIndexQuery {
     pub tag: Option<String>,
     pub month: Option<String>,
     pub cal: Option<String>,
+    pub page: Option<String>,
     pub comment: Option<String>,
     pub comment_err: Option<String>,
 }
@@ -478,6 +479,108 @@ fn render_twitter_index(
     )
 }
 
+const DATED_INDEX_PAGE_SIZE: usize = 20;
+
+fn build_dated_index_url(
+    base_url: &str,
+    date_filter: Option<&str>,
+    month_filter: Option<&str>,
+    tag_filter: Option<&str>,
+    cal_param: Option<&str>,
+    page: usize,
+) -> String {
+    let mut params = Vec::new();
+    if let Some(d) = date_filter {
+        params.push(format!("date={}", crate::blog::url_encode(d)));
+    }
+    if let Some(m) = month_filter {
+        params.push(format!("month={}", crate::blog::url_encode(m)));
+    }
+    if let Some(t) = tag_filter {
+        params.push(format!("tag={}", crate::blog::url_encode(t)));
+    }
+    if let Some(c) = cal_param {
+        params.push(format!("cal={}", crate::blog::url_encode(c)));
+    }
+    if page > 1 {
+        params.push(format!("page={page}"));
+    }
+    if params.is_empty() {
+        base_url.to_string()
+    } else {
+        format!("{base_url}?{}", params.join("&"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pagination_nav(
+    base_url: &str,
+    date_filter: Option<&str>,
+    month_filter: Option<&str>,
+    tag_filter: Option<&str>,
+    cal_param: Option<&str>,
+    current_page: usize,
+    total_pages: usize,
+    total_items: usize,
+    start_idx: usize,
+    end_idx: usize,
+) -> String {
+    if total_pages <= 1 {
+        return String::new();
+    }
+
+    let make_url = |p: usize| {
+        escape_html(&build_dated_index_url(
+            base_url,
+            date_filter,
+            month_filter,
+            tag_filter,
+            cal_param,
+            p,
+        ))
+    };
+
+    let mut html = String::from("<nav class=\"pagination\" aria-label=\"ページ送り\">\n");
+    if current_page > 1 {
+        html.push_str(&format!(
+            "<a href=\"{}\">&laquo; 前へ</a>",
+            make_url(current_page - 1)
+        ));
+    }
+
+    let mut prev_shown = 0usize;
+    for p in 1..=total_pages {
+        let show = p == 1
+            || p == total_pages
+            || (p >= current_page.saturating_sub(2) && p <= current_page + 2);
+        if !show {
+            continue;
+        }
+        if prev_shown > 0 && p > prev_shown + 1 {
+            html.push_str("<span class=\"page-gap\">&hellip;</span>");
+        }
+        if p == current_page {
+            html.push_str(&format!("<strong class=\"page-current\">{p}</strong>"));
+        } else {
+            html.push_str(&format!("<a href=\"{}\">{p}</a>", make_url(p)));
+        }
+        prev_shown = p;
+    }
+
+    if current_page < total_pages {
+        html.push_str(&format!(
+            "<a href=\"{}\">次へ &raquo;</a>",
+            make_url(current_page + 1)
+        ));
+    }
+    html.push_str(&format!(
+        " <small class=\"page-range\">（全 {total_items} 件 / {}〜{} 件目）</small>\n</nav>\n",
+        start_idx + 1,
+        end_idx
+    ));
+    html
+}
+
 fn render_dated_section_index(
     state: &AppState,
     session: Option<&AdminSession>,
@@ -564,7 +667,38 @@ fn render_dated_section_index(
     if entries.is_empty() {
         body.push_str(&format!("<p>{}</p>\n", escape_html(cfg.empty_message)));
     } else {
-        for page in entries.iter().take(20) {
+        let total_items = entries.len();
+        let total_pages = total_items.div_ceil(DATED_INDEX_PAGE_SIZE);
+        let requested_page = query
+            .page
+            .as_deref()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&p| p >= 1)
+            .unwrap_or(1);
+        let current_page = requested_page.min(total_pages);
+        let start_idx = (current_page - 1) * DATED_INDEX_PAGE_SIZE;
+        let end_idx = (start_idx + DATED_INDEX_PAGE_SIZE).min(total_items);
+        let cal_param = query
+            .cal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let pagination_html = render_pagination_nav(
+            cfg.base_url,
+            date_filter,
+            month_filter,
+            tag_filter,
+            cal_param,
+            current_page,
+            total_pages,
+            total_items,
+            start_idx,
+            end_idx,
+        );
+        body.push_str(&pagination_html);
+
+        for page in &entries[start_idx..end_idx] {
             let stem = if cfg.allow_blog_edit {
                 page.slug.strip_prefix(cfg.prefix)
             } else {
@@ -585,6 +719,8 @@ fn render_dated_section_index(
                 entry_html
             ));
         }
+
+        body.push_str(&pagination_html);
     }
 
     render_layout_for_page(

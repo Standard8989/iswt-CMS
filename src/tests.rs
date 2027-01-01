@@ -3956,3 +3956,51 @@ async fn twitter_archive_days_skip_scheduler_and_cancel_all_stops_queue() {
     assert!(!content_dir.join("twitter/2026-10-01.md").exists());
     assert!(!content_dir.join("twitter/2026-10-02.md").exists());
 }
+
+#[tokio::test]
+async fn dated_section_index_supports_numbered_pagination_and_preserves_filters() {
+    let (app, _guard, content_dir) = setup_test_app(false);
+    fs::create_dir_all(content_dir.join("twitter")).unwrap();
+    for day in 1..=25u32 {
+        let md = format!(
+            "# 2026-11-{day:02}「テスト日記{day:02}」\n<!-- tags: twitter-diary, keep -->\n\n本文 {day:02}\n"
+        );
+        fs::write(content_dir.join(format!("twitter/2026-11-{day:02}.md")), md).unwrap();
+    }
+
+    // 1 ページ目: 最新 20 件 (25..=6) + 番号リンク `1` `2` `次へ`
+    let (st, p1) = send_get(&app, "/twitter/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(p1.contains("テスト日記25"));
+    assert!(p1.contains("テスト日記06"));
+    assert!(!p1.contains("テスト日記05"));
+    assert!(p1.contains("<strong class=\"page-current\">1</strong>"));
+    assert!(p1.contains("<a href=\"/twitter/?page=2\">2</a>"));
+    assert!(p1.contains("次へ &raquo;"));
+    assert!(p1.contains("全 25 件 / 1〜20 件目"));
+
+    // 2 ページ目: 残り 5 件 (5..=1) + `前へ` `1` `2`
+    let (st, p2) = send_get(&app, "/twitter/?page=2", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(p2.contains("テスト日記05"));
+    assert!(p2.contains("テスト日記01"));
+    assert!(!p2.contains("テスト日記06"));
+    assert!(p2.contains("&laquo; 前へ"));
+    assert!(p2.contains("<a href=\"/twitter/\">1</a>"));
+    assert!(p2.contains("<strong class=\"page-current\">2</strong>"));
+    assert!(p2.contains("全 25 件 / 21〜25 件目"));
+
+    // 範囲外・不正値も安全に丸める
+    let (st, p_over) = send_get(&app, "/twitter/?page=999", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(p_over.contains("<strong class=\"page-current\">2</strong>"));
+
+    let (st, p_bad) = send_get(&app, "/twitter/?page=abc", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(p_bad.contains("<strong class=\"page-current\">1</strong>"));
+
+    // 絞り込みパラメータがページリンクに維持される
+    let (st, p_tag) = send_get(&app, "/twitter/?tag=keep&page=1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(p_tag.contains("href=\"/twitter/?tag=keep&amp;page=2\""));
+}
