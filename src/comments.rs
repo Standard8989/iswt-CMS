@@ -196,7 +196,10 @@ pub struct BlockedSpamEntry {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CommentsData {
+    /// 旧バージョン互換フィールド（現在は `next_id_by_slug` で記事ごとに採番する）。
     pub next_id: u64,
+    /// 記事 (`slug`) ごとの次回コメント番号（削除後も同一記事内で番号を再利用しない）。
+    pub next_id_by_slug: BTreeMap<String, u64>,
     /// 管理者キャップ (`★管理者`) 判定用の SHA-256 hex ハッシュ（生キーは保存しない）。
     pub admin_trip_sha256: Option<String>,
     pub by_slug: BTreeMap<String, Vec<CommentItem>>,
@@ -315,8 +318,15 @@ impl CommentsState {
             (None, None, None)
         };
 
-        let id = guard.next_id.max(1);
-        guard.next_id = id + 1;
+        let next_from_map = guard.next_id_by_slug.get(slug).copied().unwrap_or(1);
+        let next_from_existing = guard
+            .by_slug
+            .get(slug)
+            .and_then(|list| list.iter().map(|c| c.id).max())
+            .unwrap_or(0)
+            + 1;
+        let id = next_from_map.max(next_from_existing).max(1);
+        guard.next_id_by_slug.insert(slug.to_string(), id + 1);
         let item = CommentItem {
             id,
             slug: slug.to_string(),
@@ -1374,7 +1384,11 @@ pub async fn show_comments_admin(
         .values()
         .flat_map(|v| v.iter().cloned())
         .collect();
-    all_comments.sort_by_key(|a| std::cmp::Reverse(a.id));
+    all_comments.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
 
     let smtp_status = if state.comments.smtp.is_configured() {
         format!(

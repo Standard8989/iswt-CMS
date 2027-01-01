@@ -545,22 +545,8 @@ fn record_tags_into_counts(counts: &mut HashMap<String, (String, usize)>, tags: 
     }
 }
 
-/// 既存 Twitter 日記の `<!-- tags: ... -->` 行へ AI タグをマージする（本文・ログは触らない）。
-pub fn merge_tags_into_diary_markdown(markdown: &str, new_tags: &[String]) -> String {
-    let mut merged = extract_tags_from_markdown(markdown);
-    if !merged.iter().any(|t| t.eq_ignore_ascii_case("twitter-diary")) {
-        merged.insert(0, "twitter-diary".to_string());
-    }
-    for t in new_tags {
-        if !merged.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
-            merged.push(t.clone());
-        }
-    }
-    write_tags_line_to_markdown(markdown, &merged)
-}
-
-/// 既存 Twitter 日記の AI タグ部分を新しいタグ一覧で丸ごと置き換える（`twitter-diary` とハンドルは維持）。
-pub fn replace_ai_tags_in_diary_markdown(
+/// 既存 Twitter 日記の `<!-- tags: ... -->` 行へ AI タグをマージする（アカウント名タグは除去し、本文・ログは触らない）。
+pub fn merge_tags_into_diary_markdown(
     markdown: &str,
     configured_handles: &[String],
     new_tags: &[String],
@@ -570,12 +556,26 @@ pub fn replace_ai_tags_in_diary_markdown(
     for tag in extract_tags_from_markdown(markdown) {
         let key = tag.to_lowercase();
         if key != "twitter-diary"
-            && ignore.contains(&key)
-            && !merged.iter().any(|e| e.eq_ignore_ascii_case(&tag))
+            && !ignore.contains(&key)
+            && !merged.iter().any(|existing| existing.eq_ignore_ascii_case(&tag))
         {
             merged.push(tag);
         }
     }
+    for t in new_tags {
+        if !merged.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+            merged.push(t.clone());
+        }
+    }
+    write_tags_line_to_markdown(markdown, &merged)
+}
+
+/// 既存 Twitter 日記の AI タグ部分を新しいタグ一覧で丸ごと置き換える（`twitter-diary` のみ維持しアカウント名タグは除去）。
+pub fn replace_ai_tags_in_diary_markdown(
+    markdown: &str,
+    new_tags: &[String],
+) -> String {
+    let mut merged = vec!["twitter-diary".to_string()];
     for t in new_tags {
         if !merged.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
             merged.push(t.clone());
@@ -2200,11 +2200,6 @@ pub fn format_twitter_diary_markdown(
 ) -> String {
     let day_str = day.format("%Y-%m-%d").to_string();
     let mut tags = vec!["twitter-diary".to_string()];
-    for item in tweets {
-        if !tags.iter().any(|t| t.eq_ignore_ascii_case(&item.handle)) {
-            tags.push(item.handle.clone());
-        }
-    }
     for t in &generated.tags {
         if !tags.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
             tags.push(t.clone());
@@ -3226,9 +3221,9 @@ pub async fn post_backfill_twitter_tags(
                 Ok(tags) => {
                     record_tags_into_counts(&mut running_counts, &tags);
                     let updated = if force {
-                        replace_ai_tags_in_diary_markdown(&md, &configured_handles, &tags)
+                        replace_ai_tags_in_diary_markdown(&md, &tags)
                     } else {
-                        merge_tags_into_diary_markdown(&md, &tags)
+                        merge_tags_into_diary_markdown(&md, &configured_handles, &tags)
                     };
                     if let Err(err) = write_atomic(&path, updated.as_bytes()) {
                         eprintln!("[twitter-diary] tag backfill write failed {:?}: {err}", path);

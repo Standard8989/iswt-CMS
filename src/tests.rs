@@ -1888,7 +1888,8 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
 
     let generated_md = fs::read_to_string(content_dir.join("twitter/2026-12-23.md")).unwrap();
     assert!(generated_md.contains("# 2026-12-23「バケツプリンとTwitter日記」"));
-    assert!(generated_md.contains("<!-- tags: twitter-diary, alice_dev, Bob_sub -->"));
+    assert!(generated_md.contains("<!-- tags: twitter-diary -->"));
+    assert!(!generated_md.contains("<!-- tags: twitter-diary, alice_dev"));
     assert!(generated_md.contains("## ゆいの日記"));
     assert!(generated_md.contains("<details>\n<summary>ツイートログ（2件）</summary>"));
     assert!(generated_md.contains("お兄ちゃん、今日は Rust の Twitter 日記機能を仕上げてテストまで通してたみたいだね。"));
@@ -3080,6 +3081,9 @@ async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
     }
     let tw_comments = state.comments.list_for_slug("twitter/2026-12-28");
     assert_eq!(tw_comments.len(), 2);
+    // 記事ごとに独立採番されるため、`about` に #1〜#3 があっても別記事は #1 から始まる
+    assert_eq!(tw_comments[0].id, 1);
+    assert_eq!(tw_comments[1].id, 2);
     assert!(!tw_comments[0].is_ai_reply);
     assert!(tw_comments[1].is_ai_reply);
     assert_eq!(tw_comments[1].author, "ゆい");
@@ -4051,10 +4055,15 @@ async fn twitter_tags_search_isolation_ai_tags_backfill_and_memory_work() {
     assert_eq!(sanitize_ai_tags("なし, twitter-diary, #料理, 料理, 大学"), vec!["料理", "大学"]);
 
     let untagged_md = "# 2026-12-01「無題の日」\n<!-- tags: twitter-diary, alice -->\n\n## ゆいの日記\n\nお兄ちゃんがラーメン食べてた。\n\n## ツイートログ\n\n- **12:00** `@alice` ([元ツイート](https://x.com/alice/status/1))\n  ラーメン\n";
-    let tagged_md = merge_tags_into_diary_markdown(untagged_md, &["ラーメン".to_string(), "食事".to_string()]);
+    let tagged_md = merge_tags_into_diary_markdown(
+        untagged_md,
+        &["alice".to_string()],
+        &["ラーメン".to_string(), "食事".to_string()],
+    );
     assert!(diary_needs_ai_tags(untagged_md, &["alice".to_string()]));
     assert!(!diary_needs_ai_tags(&tagged_md, &["alice".to_string()]));
-    assert!(tagged_md.contains("<!-- tags: twitter-diary, alice, ラーメン, 食事 -->"));
+    assert!(tagged_md.contains("<!-- tags: twitter-diary, ラーメン, 食事 -->"));
+    assert!(!tagged_md.contains("<!-- tags: twitter-diary, alice"));
     assert!(tagged_md.contains("お兄ちゃんがラーメン食べてた。"));
 
     // 2. ウィジェット分離 (`{{tags}}` / `{{search}}` vs `{{twitter_tags}}` / `{{twitter_search}}`)
@@ -4248,7 +4257,8 @@ async fn twitter_tags_search_isolation_ai_tags_backfill_and_memory_work() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let dec3_md = fs::read_to_string(content_dir.join("twitter/2026-12-03.md")).unwrap();
-    assert!(dec3_md.contains("<!-- tags: twitter-diary, alice, 開発, 夜景 -->"));
+    assert!(dec3_md.contains("<!-- tags: twitter-diary, 開発, 夜景 -->"));
+    assert!(!dec3_md.contains("<!-- tags: twitter-diary, alice"));
     assert!(state.twitter_memory.get().content.contains("夜景の写真も好き"));
     assert!(
         seen_users
