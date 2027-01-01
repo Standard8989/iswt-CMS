@@ -34,15 +34,28 @@ pub enum TagMode {
     Or,
 }
 
-/// `/search` の複数タグ (`?tag=A&tag=B`) や日付範囲 (`since`/`until`) を保持するクエリ構造体。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchScope {
+    #[default]
+    Regular,
+    Twitter,
+}
+
+/// `/search` の複数タグ (`?tag=A&tag=B`) や日付範囲 (`since`/`until`)・検索対象 (`scope`) を保持するクエリ構造体。
 #[derive(Debug, PartialEq, Eq)]
 pub struct SearchParams {
+    pub scope: SearchScope,
     pub q: String,
     pub tags: Vec<String>,
     pub tag_mode: TagMode,
     pub since: String,
     pub until: String,
     pub cal: Option<String>,
+}
+
+/// Twitter 日記の個別記事ページ (`twitter/YYYY-MM-DD`) か判定する。
+pub fn is_twitter_diary_page(page: &PageSummary) -> bool {
+    page.slug.starts_with("twitter/") && page.slug != "twitter/index"
 }
 
 /// 検索式の構文木 (AST)。C++ の再帰下降パーサと同じ発想で組み立てる。
@@ -318,14 +331,18 @@ pub fn collect_tag_counts(pages: &[PageSummary]) -> Vec<(String, usize)> {
 }
 
 /// 記事ヘッダ・検索結果で使うクリック可能なタグチップ群 (`<span class="tags">...`) を生成する。
-pub fn render_tag_links_inline(tags: &[String]) -> String {
+pub fn render_tag_links_inline_for(tags: &[String], scope: SearchScope) -> String {
     if tags.is_empty() {
         return String::new();
     }
+    let prefix = match scope {
+        SearchScope::Regular => "/search?tag=",
+        SearchScope::Twitter => "/search?scope=twitter&tag=",
+    };
     let mut html = String::from("<span class=\"tags\">");
     for tag in tags {
         html.push_str(&format!(
-            "<a class=\"tag-chip\" href=\"/search?tag={}\">{}</a> ",
+            "<a class=\"tag-chip\" href=\"{prefix}{}\">{}</a> ",
             url_encode(tag),
             escape_html(tag)
         ));
@@ -335,24 +352,38 @@ pub fn render_tag_links_inline(tags: &[String]) -> String {
 }
 
 /// 記事上部などに差し込む「投稿日・タグ・（管理者なら）編集リンク」のメタ情報バーを生成する。
-pub fn render_page_meta_bar(
+pub fn render_page_meta_bar_for(
     diary_date: Option<&str>,
     tags: &[String],
     diary_entry_stem: Option<&str>,
+    is_twitter: bool,
 ) -> String {
     if diary_date.is_none() && tags.is_empty() && diary_entry_stem.is_none() {
         return String::new();
     }
+    let date_base = if is_twitter {
+        "/twitter/?date="
+    } else {
+        "/diary/?date="
+    };
+    let scope = if is_twitter {
+        SearchScope::Twitter
+    } else {
+        SearchScope::Regular
+    };
     let mut parts = Vec::new();
     if let Some(date) = diary_date {
         parts.push(format!(
-            "投稿日: <a href=\"/diary/?date={}\">{}</a>",
+            "投稿日: <a href=\"{date_base}{}\">{}</a>",
             escape_html(date),
             escape_html(date)
         ));
     }
     if !tags.is_empty() {
-        parts.push(format!("タグ: {}", render_tag_links_inline(tags)));
+        parts.push(format!(
+            "タグ: {}",
+            render_tag_links_inline_for(tags, scope)
+        ));
     }
     if let Some(stem) = diary_entry_stem {
         parts.push(format!(
@@ -363,7 +394,7 @@ pub fn render_page_meta_bar(
     format!("<div class=\"entry-meta\">{}</div>\n", parts.join(" | "))
 }
 
-/// `{{search}}` ウィジェット用のコンパクトなサイト内検索フォームを描画する。
+/// `{{search}}` ウィジェット用のコンパクトなサイト内検索フォームを描画する（Twitter 日記は別枠）。
 pub fn render_search_box_html() -> String {
     String::from(
         "<form class=\"search-box\" method=\"get\" action=\"/search\">\n\
@@ -373,16 +404,50 @@ pub fn render_search_box_html() -> String {
     )
 }
 
-/// `{{tags}}` ウィジェット用のタグ一覧 HTML を生成する。
+/// `{{twitter_search}}` ウィジェット用の Twitter 日記専用検索フォームを描画する。
+pub fn render_twitter_search_box_html() -> String {
+    String::from(
+        "<form class=\"search-box\" method=\"get\" action=\"/search\">\n\
+         <input type=\"hidden\" name=\"scope\" value=\"twitter\">\n\
+         <input type=\"text\" name=\"q\" placeholder=\"Twitter日記検索 / tag:...\" aria-label=\"Twitter日記検索\">\n\
+         <button type=\"submit\">検索</button>\n\
+         </form>\n",
+    )
+}
+
+/// `{{tags}}` ウィジェット用のタグ一覧 HTML を生成する（Twitter 日記のタグは除外して別枠管理）。
 pub fn render_tags_html(pages: &[PageSummary]) -> String {
+    let regular: Vec<PageSummary> = pages
+        .iter()
+        .filter(|p| !p.slug.starts_with("twitter/"))
+        .cloned()
+        .collect();
+    render_tags_html_for(&regular, SearchScope::Regular)
+}
+
+/// `{{twitter_tags}}` ウィジェット・`/twitter/` 用の Twitter 日記タグ一覧 HTML を生成する。
+pub fn render_twitter_tags_html(pages: &[PageSummary]) -> String {
+    let twitter: Vec<PageSummary> = pages
+        .iter()
+        .filter(|p| is_twitter_diary_page(p))
+        .cloned()
+        .collect();
+    render_tags_html_for(&twitter, SearchScope::Twitter)
+}
+
+fn render_tags_html_for(pages: &[PageSummary], scope: SearchScope) -> String {
     let counts = collect_tag_counts(pages);
     if counts.is_empty() {
         return String::from("<div class=\"tag-list\"><small>タグはまだありません。</small></div>\n");
     }
+    let prefix = match scope {
+        SearchScope::Regular => "/search?tag=",
+        SearchScope::Twitter => "/search?scope=twitter&tag=",
+    };
     let mut html = String::from("<div class=\"tag-list\">\n");
     for (tag, count) in counts {
         html.push_str(&format!(
-            "<a class=\"tag-chip\" href=\"/search?tag={}\">{} ({})</a>\n",
+            "<a class=\"tag-chip\" href=\"{prefix}{}\">{} ({})</a>\n",
             url_encode(&tag),
             escape_html(&tag),
             count
@@ -529,6 +594,7 @@ fn render_calendar_html_for(
 /// 変換できないため、`RawQuery` から直接パースして複数タグチェックボックスを扱えるようにする。
 pub fn parse_search_params(raw_query: Option<&str>) -> SearchParams {
     let mut params = SearchParams {
+        scope: SearchScope::Regular,
         q: String::new(),
         tags: Vec::new(),
         tag_mode: TagMode::And,
@@ -549,6 +615,13 @@ pub fn parse_search_params(raw_query: Option<&str>) -> SearchParams {
         let key = url_decode(raw_k);
         let val = url_decode(raw_v);
         match key.as_str() {
+            "scope" => {
+                if val.eq_ignore_ascii_case("twitter") {
+                    params.scope = SearchScope::Twitter;
+                } else {
+                    params.scope = SearchScope::Regular;
+                }
+            }
             "q" => params.q = val.trim().to_string(),
             "tag" => {
                 let tag = val.trim();
@@ -912,8 +985,27 @@ fn render_search_page_form(params: &SearchParams, all_tags: &[(String, usize)]) 
         ""
     };
 
+    let scope_hidden = match params.scope {
+        SearchScope::Regular => "",
+        SearchScope::Twitter => "<input type=\"hidden\" name=\"scope\" value=\"twitter\">\n",
+    };
+    let clear_href = match params.scope {
+        SearchScope::Regular => "/search",
+        SearchScope::Twitter => "/search?scope=twitter",
+    };
+    let scope_switch = match params.scope {
+        SearchScope::Regular => {
+            "<p>検索対象: <strong>通常ページ・日記</strong> | <a href=\"/search?scope=twitter\">Twitter 日記</a></p>\n"
+        }
+        SearchScope::Twitter => {
+            "<p>検索対象: <a href=\"/search\">通常ページ・日記</a> | <strong>Twitter 日記</strong></p>\n"
+        }
+    };
+
     format!(
-        "<form class=\"cms-form search-page-form\" method=\"get\" action=\"/search\">\n\
+        "{scope_switch}\
+         <form class=\"cms-form search-page-form\" method=\"get\" action=\"/search\">\n\
+         {scope_hidden}\
          <p><label for=\"search-q\">キーワード / 検索式:</label><br>\n\
          <input id=\"search-q\" type=\"text\" name=\"q\" size=\"46\" value=\"{}\" placeholder=\"例: Rust axum  または  (tag:Rust OR tag:diary) AND tag:web\"></p>\n\
          <p><label for=\"search-since\">期間:</label>\n\
@@ -923,7 +1015,7 @@ fn render_search_page_form(params: &SearchParams, all_tags: &[(String, usize)]) 
          <label><input type=\"radio\" name=\"tag_mode\" value=\"and\"{and_checked}> すべて含む (AND)</label>\n\
          <label><input type=\"radio\" name=\"tag_mode\" value=\"or\"{or_checked}> いずれか含む (OR)</label>\n\
          <div class=\"tag-checkboxes\">{checks}</div></p>\n\
-         <p><input type=\"submit\" value=\"検索する\"> <a href=\"/search\">条件をクリア</a></p>\n\
+         <p><input type=\"submit\" value=\"検索する\"> <a href=\"{clear_href}\">条件をクリア</a></p>\n\
          <p><small>検索式ヒント: <code>tag:rust</code> / <code>title:語句</code> / <code>since:YYYY-MM-DD</code> / <code>until:YYYY-MM-DD</code> / <code>AND</code> / <code>OR</code> / <code>NOT</code> / <code>-除外語</code> / <code>( )</code> がそのまま使えます。</small></p>\n\
          </form>\n",
         escape_html(&params.q),
@@ -932,7 +1024,7 @@ fn render_search_page_form(params: &SearchParams, all_tags: &[(String, usize)]) 
     )
 }
 
-/// `GET /search` — サイト全体（通常ページ＋技術ブログ/日記）の複合検索・タグ・期間絞り込み。
+/// `GET /search` — 通常ページ・日記と Twitter 日記を分離した複合検索・タグ・期間絞り込み。
 pub async fn show_search(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
@@ -940,9 +1032,15 @@ pub async fn show_search(
 ) -> Response {
     let session = current_session(&state, &cookies);
     let all_pages = collect_pages(&state.content_dir);
-    let all_tags = collect_tag_counts(&all_pages);
-
     let params = parse_search_params(raw_query.as_deref());
+    let scoped_pages: Vec<PageSummary> = all_pages
+        .into_iter()
+        .filter(|p| match params.scope {
+            SearchScope::Regular => !p.slug.starts_with("twitter/"),
+            SearchScope::Twitter => is_twitter_diary_page(p),
+        })
+        .collect();
+    let all_tags = collect_tag_counts(&scoped_pages);
     let parsed = parse_search_query(&params.q);
     let mut warnings = parsed.warnings;
 
@@ -973,7 +1071,7 @@ pub async fn show_search(
         || since_valid.is_some()
         || until_valid.is_some();
 
-    let mut matches: Vec<&PageSummary> = all_pages
+    let mut matches: Vec<&PageSummary> = scoped_pages
         .iter()
         .filter(|page| {
             if let Some(ref expr) = parsed.expr
@@ -1016,7 +1114,21 @@ pub async fn show_search(
             .then_with(|| b.modified.cmp(&a.modified))
     });
 
-    let mut body = String::from("<h1>サイト内検索・タグ一覧</h1>\n");
+    let page_heading = match params.scope {
+        SearchScope::Regular => "サイト内検索・タグ一覧",
+        SearchScope::Twitter => "Twitter 日記 検索・タグ一覧",
+    };
+    let page_title = match params.scope {
+        SearchScope::Regular => "サイト内検索",
+        SearchScope::Twitter => "Twitter 日記検索",
+    };
+    let tags_heading = match params.scope {
+        SearchScope::Regular => "すべてのタグ（通常ページ・日記）",
+        SearchScope::Twitter => "Twitter 日記のタグ",
+    };
+    let is_tw_scope = params.scope == SearchScope::Twitter;
+
+    let mut body = format!("<h1>{page_heading}</h1>\n");
     body.push_str(&render_search_page_form(&params, &all_tags));
 
     for warn in &warnings {
@@ -1062,7 +1174,7 @@ pub async fn show_search(
         } else {
             for page in matches {
                 let snippet = make_search_snippet(&page.body_text, &snippet_terms);
-                let meta = render_page_meta_bar(page.post_date(), &page.tags, None);
+                let meta = render_page_meta_bar_for(page.post_date(), &page.tags, None, is_tw_scope);
                 body.push_str(&format!(
                     "<div class='entry'>\n<h2><a href=\"{}\">{}</a></h2>\n{}\n<p>{}</p>\n</div>\n",
                     escape_html(&page.url),
@@ -1076,15 +1188,15 @@ pub async fn show_search(
         body.push_str("<p>キーワード・期間・タグチェックボックスを指定して検索するか、下のタグをクリックして絞り込めます。</p>\n");
     }
 
-    body.push_str("<h2>すべてのタグ</h2>\n");
-    body.push_str(&render_tags_html(&all_pages));
+    body.push_str(&format!("<h2>{tags_heading}</h2>\n"));
+    body.push_str(&render_tags_html_for(&scoped_pages, params.scope));
 
     let cal_ym = parse_year_month(params.cal.as_deref());
 
     render_layout_for_month(
         &state,
         LayoutPage {
-            page_title: "サイト内検索",
+            page_title,
             content_html: &body,
             show_breadcrumbs: true,
             status: StatusCode::OK,

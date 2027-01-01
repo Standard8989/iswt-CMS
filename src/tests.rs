@@ -30,9 +30,10 @@ use crate::{
     render::{WidgetContext, app_version_label, render_markdown, render_markdown_with_widgets},
     site::{SiteConfigState, SiteLayoutState, normalize_dir_key, sanitize_css_length},
     twitter::{
-        TwitterConfigState, TwitterInboxState, TwitterJobQueue, TwitterRuntimeEnv,
-        find_due_unsummarized_days, parse_generated_diary, process_due_twitter_days,
-        twitter_day_for_timestamp,
+        TwitterConfigState, TwitterInboxState, TwitterJobQueue, TwitterMemoryState,
+        TwitterRuntimeEnv, diary_needs_ai_tags, find_due_unsummarized_days,
+        merge_tags_into_diary_markdown, parse_generated_diary, process_due_twitter_days,
+        sanitize_ai_tags, twitter_day_for_timestamp,
     },
     upload::{resolve_unique_upload_filename, sanitize_upload_filename},
 };
@@ -94,6 +95,7 @@ fn setup_test_app_with_twitter(
     };
     let twitter_config = TwitterConfigState::load(root.join("data/twitter_config.json"), &twitter_env);
     let twitter_inbox = TwitterInboxState::load(root.join("data/twitter_inbox.json"));
+    let twitter_memory = TwitterMemoryState::load(root.join("data/twitter_memory.json"));
     let twitter_jobs = TwitterJobQueue::new(twitter_env.openkodo_max_concurrency);
     let comments = CommentsState::load(root.join("data/comments.json"), SmtpNotifyConfig::default());
 
@@ -110,6 +112,7 @@ fn setup_test_app_with_twitter(
         twitter_env,
         twitter_config,
         twitter_inbox,
+        twitter_memory,
         twitter_jobs,
         comments,
     });
@@ -1957,9 +1960,19 @@ async fn twitter_api_ingest_admin_openkodo_and_routing_work() {
     assert_eq!(status, StatusCode::OK);
     assert!(!diary_html.contains("2026-12-23「バケツプリンとTwitter日記」"));
 
-    let (status, search_html) = send_get(
+    // 通常検索からは分離され、`scope=twitter` 検索でのみヒットする
+    let (status, regular_search_html) = send_get(
         &app,
         "/search?tag=twitter-diary&since=2026-12-23&until=2026-12-23",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!regular_search_html.contains("2026-12-23「バケツプリンとTwitter日記」"));
+
+    let (status, search_html) = send_get(
+        &app,
+        "/search?scope=twitter&tag=twitter-diary&since=2026-12-23&until=2026-12-23",
         None,
     )
     .await;
@@ -2379,6 +2392,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             past: &past,
             extra_prompt: "",
             existing_draft: None,
+            memory: "",
         },
     )
     .await
@@ -2399,6 +2413,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             past: &past,
             extra_prompt: "",
             existing_draft: None,
+            memory: "",
         },
     )
     .await
@@ -2431,6 +2446,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             past: &past,
             extra_prompt: "",
             existing_draft: None,
+            memory: "",
         },
     )
     .await
@@ -2451,6 +2467,7 @@ async fn twitter_openkodo_parses_reasoning_and_retries_length_cutoff() {
             past: &past,
             extra_prompt: "",
             existing_draft: None,
+            memory: "",
         },
     )
     .await
@@ -2607,6 +2624,7 @@ async fn twitter_multimodal_images_and_text_fallback_work() {
             past: &past,
             extra_prompt: "",
             existing_draft: None,
+            memory: "",
         },
     )
     .await
@@ -4003,4 +4021,235 @@ async fn dated_section_index_supports_numbered_pagination_and_preserves_filters(
     let (st, p_tag) = send_get(&app, "/twitter/?tag=keep&page=1", None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(p_tag.contains("href=\"/twitter/?tag=keep&amp;page=2\""));
+}
+
+#[tokio::test]
+async fn twitter_tags_search_isolation_ai_tags_backfill_and_memory_work() {
+    // 1. パース・タグサニタイズ・既存日記判定の単体テスト
+    let parsed = parse_generated_diary(
+        "TITLE: 深夜の艦これとRust\n\
+         TAGS: #艦これ, Rust, twitter-diary, 深夜作業, なし, 5個目切り捨て\n\
+         MEMORY_UPDATE:\n\
+         - 艦これと Rust をよく触る\n\
+         - 夜更かししがち\n\n\
+         今日はお兄ちゃんがずっと艦これと Rust をやってたんだよ！",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(parsed.title, "深夜の艦これとRust");
+    assert_eq!(parsed.tags, vec!["艦これ", "Rust", "深夜作業", "5個目切り捨て"]);
+    assert_eq!(
+        parsed.memory_update.as_deref(),
+        Some("- 艦これと Rust をよく触る\n- 夜更かししがち")
+    );
+    assert!(parsed.body.contains("艦これと Rust"));
+    assert_eq!(sanitize_ai_tags("なし, twitter-diary, #料理, 料理, 大学"), vec!["料理", "大学"]);
+
+    let untagged_md = "# 2026-12-01「無題の日」\n<!-- tags: twitter-diary, alice -->\n\n## ゆいの日記\n\nお兄ちゃんがラーメン食べてた。\n\n## ツイートログ\n\n- **12:00** `@alice` ([元ツイート](https://x.com/alice/status/1))\n  ラーメン\n";
+    let tagged_md = merge_tags_into_diary_markdown(untagged_md, &["ラーメン".to_string(), "食事".to_string()]);
+    assert!(diary_needs_ai_tags(untagged_md, &["alice".to_string()]));
+    assert!(!diary_needs_ai_tags(&tagged_md, &["alice".to_string()]));
+    assert!(tagged_md.contains("<!-- tags: twitter-diary, alice, ラーメン, 食事 -->"));
+    assert!(tagged_md.contains("お兄ちゃんがラーメン食べてた。"));
+
+    // 2. ウィジェット分離 (`{{tags}}` / `{{search}}` vs `{{twitter_tags}}` / `{{twitter_search}}`)
+    let pages = vec![
+        PageSummary {
+            slug: "diary/2026-12-01".to_string(),
+            url: "/diary/2026-12-01.html".to_string(),
+            title: "通常日記".to_string(),
+            tags: vec!["通常タグ".to_string()],
+            diary_date: Some("2026-12-01".to_string()),
+            twitter_date: None,
+            body_text: "# 通常日記\n通常本文".to_string(),
+            modified: SystemTime::UNIX_EPOCH,
+        },
+        PageSummary {
+            slug: "twitter/2026-12-01".to_string(),
+            url: "/twitter/2026-12-01.html".to_string(),
+            title: "Twitter日記".to_string(),
+            tags: vec!["twitter-diary".to_string(), "TW専用タグ".to_string()],
+            diary_date: None,
+            twitter_date: Some("2026-12-01".to_string()),
+            body_text: "# Twitter日記\nTW本文".to_string(),
+            modified: SystemTime::UNIX_EPOCH,
+        },
+    ];
+    let widgets_html = render_markdown_with_widgets(
+        "{{tags}}\n{{twitter_tags}}\n{{twitter_search}}",
+        &WidgetContext {
+            pages: &pages,
+            calendar_ym: Some((2026, 12)),
+        },
+    );
+    assert!(widgets_html.contains("href=\"/search?tag=%E9%80%9A%E5%B8%B8%E3%82%BF%E3%82%B0\""));
+    assert!(widgets_html.contains("href=\"/search?scope=twitter&tag=TW%E5%B0%82%E7%94%A8%E3%82%BF%E3%82%B0\""));
+    assert!(widgets_html.contains("name=\"scope\" value=\"twitter\""));
+
+    // 3. HTTP + モック OpenKodo: タグ補完・初期メモリ生成・生成時メモリ参照＆自動追記
+    let seen_users = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_users_clone = Arc::clone(&seen_users);
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let users = Arc::clone(&seen_users_clone);
+            async move {
+                let sys = payload["messages"][0]["content"].as_str().unwrap_or("").to_string();
+                let usr = payload["messages"][1]["content"].as_str().unwrap_or("").to_string();
+                users.lock().unwrap().push(usr);
+                let reply = if sys.contains("タグ付け担当") {
+                    "TAGS: ラーメン, 昼食, 散歩"
+                } else if sys.contains("記憶ノート整理係") {
+                    "- ラーメンが好き\n- よく Rust を書く"
+                } else {
+                    "TITLE: メモリ活用の日\nTAGS: 開発, 夜景\nMEMORY_UPDATE:\n- 夜景の写真も好き\n\n今日は開発しながら夜景を見てたみたいだよ！"
+                };
+                axum::Json(serde_json::json!({
+                    "choices": [{ "message": { "content": reply } }]
+                }))
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+    let mock_base = format!("http://{mock_addr}/v1");
+
+    let ((app, guard, content_dir), state) = setup_test_app_with_twitter(
+        true,
+        Some("mem-token"),
+        Some(&mock_base),
+        Some("mem-key"),
+    );
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+    let _ = send_form_post(
+        &app,
+        "/_admin/twitter",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("enabled", "1"),
+            ("handles", "alice"),
+            ("cutoff_hour", "7"),
+            ("openkodo_model", "deepseek-v4.1-flash-1214"),
+            ("memory_auto_update", "1"),
+            ("extra_prompt", ""),
+        ],
+    )
+    .await;
+
+    fs::create_dir_all(content_dir.join("diary")).unwrap();
+    fs::create_dir_all(content_dir.join("twitter")).unwrap();
+    fs::write(
+        content_dir.join("diary/2026-11-30.md"),
+        "# 通常メモ\n<!-- tags: rust -->\n\nRust の勉強をした。\n",
+    )
+    .unwrap();
+    fs::write(content_dir.join("twitter/2026-12-01.md"), untagged_md).unwrap();
+    fs::write(content_dir.join("twitter/2026-12-02.md"), tagged_md.replace("2026-12-01", "2026-12-02")).unwrap();
+
+    // 検索ページでも通常 vs Twitter が完全分離（左ペイン {{recent}} のリンクは除く）
+    let (st, reg_s) = send_get(&app, "/search?tag=rust", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(reg_s.contains("value=\"rust\""));
+    assert!(!reg_s.contains("value=\"twitter-diary\""));
+    assert!(reg_s.contains("検索結果: <strong>1</strong> 件"));
+    let (st, tw_s) = send_get(&app, "/search?scope=twitter&tag=twitter-diary", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(tw_s.contains("value=\"twitter-diary\""));
+    assert!(!tw_s.contains("value=\"rust\""));
+    assert!(tw_s.contains("検索結果: <strong>2</strong> 件"));
+    assert!(!tw_s.contains("<h2><a href=\"/diary/2026-11-30.html\">"));
+
+    // 過去日記タグ補完: タグなし 1 件 (2026-12-01) のみ更新される
+    let (st, hdrs, _) = send_form_post(
+        &app,
+        "/_admin/twitter/backfill-tags",
+        Some(&cookie),
+        &[("csrf_token", &csrf)],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/_admin/twitter?tags_queued=1");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let md_now = fs::read_to_string(content_dir.join("twitter/2026-12-01.md")).unwrap();
+        if md_now.contains("ラーメン, 昼食, 散歩") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for tag backfill");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // 初期メモリ生成 → data/twitter_memory.json に非公開保存される
+    let (st, hdrs, _) = send_form_post(
+        &app,
+        "/_admin/twitter/memory/init",
+        Some(&cookie),
+        &[("csrf_token", &csrf)],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/_admin/twitter?memory_queued=1");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if state.twitter_memory.get().content.contains("ラーメンが好き") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for memory init");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(guard.path().join("data/twitter_memory.json").exists());
+    let (st, _) = send_get(&app, "/data/twitter_memory.json", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 次の日記生成で共有メモリが参照され、AI タグ＆メモリ自動追記が反映される
+    let live_req = Request::builder()
+        .method("POST")
+        .uri("/_api/twitter/ingest")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer mem-token")
+        .body(Body::from(
+            serde_json::json!({
+                "browser": "edge",
+                "tweets": [{
+                    "id": "3001",
+                    "handle": "alice",
+                    "text": "開発しながら夜景見た",
+                    "created_at": "2026-12-03T22:00:00+09:00",
+                    "media_urls": []
+                }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (st, _, _) = send_request(&app, live_req).await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = send_form_post(
+        &app,
+        "/_admin/twitter/generate",
+        Some(&cookie),
+        &[("csrf_token", &csrf), ("day", "2026-12-03")],
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if content_dir.join("twitter/2026-12-03.md").exists() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for diary with memory");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let dec3_md = fs::read_to_string(content_dir.join("twitter/2026-12-03.md")).unwrap();
+    assert!(dec3_md.contains("<!-- tags: twitter-diary, alice, 開発, 夜景 -->"));
+    assert!(state.twitter_memory.get().content.contains("夜景の写真も好き"));
+    assert!(
+        seen_users
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.contains("ゆいが覚えているお兄ちゃんについてのメモ") && u.contains("ラーメンが好き"))
+    );
 }

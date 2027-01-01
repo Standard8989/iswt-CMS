@@ -24,8 +24,8 @@ use crate::{
     blog::{
         CalendarQuery, DiarySlugPart, extract_diary_date_from_stem, extract_diary_slug_suffix,
         extract_tags_from_markdown, format_tags_comment, parse_diary_slug_part, parse_tags,
-        parse_year_month, render_page_meta_bar, render_tags_html, split_diary_meta_and_body,
-        strip_leading_h1_and_tag_comments,
+        parse_year_month, render_page_meta_bar_for, render_tags_html, render_twitter_tags_html,
+        split_diary_meta_and_body, strip_leading_h1_and_tag_comments,
     },
     render::{
         DEFAULT_LEFT_MARKDOWN, DEFAULT_RIGHT_MARKDOWN, LayoutPage, WidgetContext, escape_html,
@@ -345,10 +345,11 @@ async fn render_markdown_page(
     let post_date = diary_stem
         .and_then(extract_diary_date_from_stem)
         .or_else(|| twitter_stem.and_then(extract_diary_date_from_stem));
-    let meta_bar = render_page_meta_bar(
+    let meta_bar = render_page_meta_bar_for(
         post_date.as_deref(),
         &tags,
         if session.is_some() { diary_stem } else { None },
+        twitter_stem.is_some(),
     );
 
     let mut content_html = meta_bar;
@@ -660,8 +661,13 @@ fn render_dated_section_index(
         .filter(|p| p.slug.starts_with(cfg.prefix) && p.slug != cfg.index_slug)
         .cloned()
         .collect();
+    let is_twitter_section = cfg.prefix == "twitter/";
     if !section_only.is_empty() {
-        body.push_str(&render_tags_html(&section_only));
+        if is_twitter_section {
+            body.push_str(&render_twitter_tags_html(&section_only));
+        } else {
+            body.push_str(&render_tags_html(&section_only));
+        }
     }
 
     if entries.is_empty() {
@@ -704,10 +710,11 @@ fn render_dated_section_index(
             } else {
                 None
             };
-            let meta = render_page_meta_bar(
+            let meta = render_page_meta_bar_for(
                 page.post_date(),
                 &page.tags,
                 if session.is_some() { stem } else { None },
+                is_twitter_section,
             );
             let clean_body = strip_leading_h1_and_tag_comments(&page.body_text);
             let entry_html = render_markdown_with_widgets(&clean_body, &ctx);

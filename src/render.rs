@@ -14,7 +14,7 @@ use crate::{
     auth::AdminSession,
     blog::{
         render_calendar_html, render_search_box_html, render_tags_html,
-        render_twitter_calendar_html,
+        render_twitter_calendar_html, render_twitter_search_box_html, render_twitter_tags_html,
     },
     content::{PageSummary, collect_pages},
     counter::is_safe_counter_token,
@@ -359,11 +359,23 @@ fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<Stri
             }
             Some(render_tags_html(ctx.pages))
         }
+        "twitter_tags" => {
+            if rest_opt.is_some() {
+                return None;
+            }
+            Some(render_twitter_tags_html(ctx.pages))
+        }
         "search" => {
             if rest_opt.is_some() {
                 return None;
             }
             Some(render_search_box_html())
+        }
+        "twitter_search" => {
+            if rest_opt.is_some() {
+                return None;
+            }
+            Some(render_twitter_search_box_html())
         }
         "moecounter" => {
             let mut parts = rest_opt.into_iter().flat_map(|r| r.split(':')).map(str::trim);

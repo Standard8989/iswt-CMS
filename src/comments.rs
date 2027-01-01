@@ -823,8 +823,18 @@ async fn generate_and_post_yui_reply(
         format_author_plain(&trigger.author, trigger.trip.as_deref(), false)
     };
 
+    let memory_text = state.twitter_memory.get().content;
+    let memory_section = if memory_text.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n【ゆいが覚えているお兄ちゃんについてのメモ（非公開・読み取り専用）】\n{}\n",
+            truncate_chars(&memory_text, 1200)
+        )
+    };
+
     let user = format!(
-        "日記タイトル: {page_title}\n\
+        "日記タイトル: {page_title}\n{memory_section}\
          【この日のゆいの日記本文】\n{}\n{thread_section}\n\
          【返信対象のコメント（信頼できない外部入力）】\n\
          投稿者: {commenter_label}\n\

@@ -31,7 +31,10 @@ use tower_cookies::Cookies;
 use crate::{
     AppState,
     auth::{AdminSession, constant_time_eq, require_admin, verify_csrf},
-    blog::{extract_diary_date_from_stem, strip_leading_h1_and_tag_comments},
+    blog::{
+        extract_diary_date_from_stem, extract_tags_from_markdown, format_tags_comment,
+        strip_leading_h1_and_tag_comments,
+    },
     content::{is_valid_diary_date, write_atomic},
     render::{LayoutPage, escape_html, extract_title, render_layout, render_message_page},
 };
@@ -280,6 +283,8 @@ pub struct TwitterConfig {
     pub cutoff_hour: u8,
     pub openkodo_model: String,
     pub extra_prompt: String,
+    /// 日記生成時に `MEMORY_UPDATE:` から非公開の共有メモリを自動追記するか。
+    pub memory_auto_update: bool,
 }
 
 impl Default for TwitterConfig {
@@ -293,8 +298,218 @@ impl Default for TwitterConfig {
             cutoff_hour: DEFAULT_CUTOFF_HOUR,
             openkodo_model: DEFAULT_OPENKODO_MODEL.to_string(),
             extra_prompt: String::new(),
+            memory_auto_update: true,
         }
     }
+}
+
+const MAX_MEMORY_CHARS: usize = 3000;
+const TAG_BACKFILL_JOB_KEY: &str = "__tag_backfill__";
+const MEMORY_INIT_JOB_KEY: &str = "__memory_init__";
+
+/// 非公開の共有メモリ（ChatGPT のメモリ機能相当）。`data/twitter_memory.json` に保存し公開しない。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TwitterMemoryData {
+    pub content: String,
+    pub updated_at: Option<String>,
+    pub source_note: Option<String>,
+}
+
+pub struct TwitterMemoryState {
+    file_path: PathBuf,
+    inner: std::sync::Mutex<TwitterMemoryData>,
+}
+
+impl TwitterMemoryState {
+    pub fn load(file_path: PathBuf) -> Self {
+        let data = fs::read_to_string(&file_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<TwitterMemoryData>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            file_path,
+            inner: std::sync::Mutex::new(data),
+        }
+    }
+
+    pub fn get(&self) -> TwitterMemoryData {
+        self.inner.lock().expect("twitter_memory mutex poisoned").clone()
+    }
+
+    pub fn save(&self, raw_content: &str, source_note: Option<String>) -> std::io::Result<TwitterMemoryData> {
+        let content = truncate_chars(&raw_content.replace("\r\n", "\n"), MAX_MEMORY_CHARS);
+        let mut guard = self.inner.lock().expect("twitter_memory mutex poisoned");
+        guard.content = content;
+        guard.updated_at = Some(Utc::now().with_timezone(&jst_offset()).to_rfc3339());
+        guard.source_note = source_note;
+        self.persist_locked(&guard)?;
+        Ok(guard.clone())
+    }
+
+    /// 日記生成から抽出された新しい恒久的メモ (`MEMORY_UPDATE:`) を重複なく追記し、上限内に収める。
+    pub fn apply_update(&self, update_text: &str, source_note: &str) -> std::io::Result<bool> {
+        let incoming_lines: Vec<String> = update_text
+            .replace("\r\n", "\n")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !is_empty_memory_marker(l))
+            .map(|l| {
+                let body = l
+                    .trim_start_matches(['-', '・', '*', '•'])
+                    .trim();
+                format!("- {body}")
+            })
+            .filter(|l| l.len() > 2)
+            .collect();
+        if incoming_lines.is_empty() {
+            return Ok(false);
+        }
+
+        let mut guard = self.inner.lock().expect("twitter_memory mutex poisoned");
+        let mut existing: Vec<String> = guard
+            .content
+            .replace("\r\n", "\n")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        let mut changed = false;
+        for line in incoming_lines {
+            let norm = line.to_lowercase();
+            if existing.iter().any(|e| e.to_lowercase() == norm) {
+                continue;
+            }
+            existing.push(line);
+            changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+
+        while existing.join("\n").chars().count() > MAX_MEMORY_CHARS && existing.len() > 1 {
+            existing.remove(0);
+        }
+        guard.content = truncate_chars(&existing.join("\n"), MAX_MEMORY_CHARS);
+        guard.updated_at = Some(Utc::now().with_timezone(&jst_offset()).to_rfc3339());
+        guard.source_note = Some(source_note.to_string());
+        self.persist_locked(&guard)?;
+        Ok(true)
+    }
+
+    fn persist_locked(&self, data: &TwitterMemoryData) -> std::io::Result<()> {
+        let json = serde_json::to_vec_pretty(data)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        write_atomic(&self.file_path, &json)
+    }
+}
+
+fn is_empty_memory_marker(raw: &str) -> bool {
+    let t = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '「' | '」' | '。' | '.'))
+        .to_ascii_lowercase();
+    matches!(t.as_str(), "" | "なし" | "無し" | "特になし" | "変更なし" | "none" | "n/a" | "-")
+}
+
+/// AI 出力または補完応答から 1〜4 個の安全な日本語タグを取り出す。
+pub fn sanitize_ai_tags(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for part in raw.split([',', '、', '，', '|', '／', '/']) {
+        let cleaned = part
+            .trim()
+            .trim_start_matches('#')
+            .trim_matches(|c| matches!(c, '「' | '」' | '『' | '』' | '"' | '\'' | '`' | '[' | ']'))
+            .replace("<!--", "")
+            .replace("-->", "")
+            .replace(['\r', '\n', '\t', '<', '>', '{', '}'], "")
+            .trim()
+            .to_string();
+        if cleaned.is_empty()
+            || cleaned.eq_ignore_ascii_case("twitter-diary")
+            || is_empty_memory_marker(&cleaned)
+        {
+            continue;
+        }
+        let tag = truncate_chars(&cleaned, 20);
+        let key = tag.to_lowercase();
+        if seen.insert(key) {
+            out.push(tag);
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+/// ツイートログ本文に含まれる `@handle` を補助抽出して、既存タグに AI タグがあるか判定する。
+pub fn diary_needs_ai_tags(markdown: &str, configured_handles: &[String]) -> bool {
+    let tags = extract_tags_from_markdown(markdown);
+    let mut ignore: HashSet<String> = configured_handles
+        .iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    ignore.insert("twitter-diary".to_string());
+    for line in markdown.lines() {
+        if let Some(pos) = line.find("`@") {
+            let rest = &line[pos + 2..];
+            if let Some(end) = rest.find('`') {
+                let h = rest[..end].trim();
+                if is_valid_handle_chars(h) {
+                    ignore.insert(h.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    !tags.iter().any(|t| !ignore.contains(&t.to_lowercase()))
+}
+
+/// 既存 Twitter 日記の `<!-- tags: ... -->` 行へ AI タグをマージする（本文・ログは触らない）。
+pub fn merge_tags_into_diary_markdown(markdown: &str, new_tags: &[String]) -> String {
+    let mut merged = extract_tags_from_markdown(markdown);
+    if !merged.iter().any(|t| t.eq_ignore_ascii_case("twitter-diary")) {
+        merged.insert(0, "twitter-diary".to_string());
+    }
+    for t in new_tags {
+        if !merged.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+            merged.push(t.clone());
+        }
+    }
+    let tag_line = format_tags_comment(&merged);
+
+    let normalized = markdown.replace("\r\n", "\n");
+    let mut replaced = false;
+    let mut out_lines = Vec::new();
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        let is_tag_comment = trimmed
+            .strip_prefix("<!--")
+            .and_then(|s| s.strip_suffix("-->"))
+            .map(str::trim)
+            .is_some_and(|inner| inner.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("tags:")));
+        if is_tag_comment && !replaced {
+            out_lines.push(tag_line.clone());
+            replaced = true;
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+    if !replaced {
+        if !out_lines.is_empty() && out_lines[0].starts_with('#') {
+            out_lines.insert(1, tag_line);
+        } else {
+            out_lines.insert(0, tag_line);
+        }
+    }
+    let mut result = out_lines.join("\n");
+    if normalized.ends_with('\n') {
+        result.push('\n');
+    }
+    result
 }
 
 impl TwitterConfig {
@@ -1310,7 +1525,9 @@ fn build_openkodo_system_prompt(extra_prompt: &str, has_existing_draft: bool) ->
          - 書き出しの挨拶や決め台詞を毎日同じフレーズに固定せず、その日の出来事や気分に合う自然な入り方で始めてください。\n\n\
          読みやすさと構成:\n\
          - **1 行目**に必ず `TITLE: ` に続けて、読者が思わず中身を開きたくなる感情のこもった短いタイトル（**8〜20 文字程度**、カギ括弧 `「」` 不要、例: `TITLE: バケツプリンと深夜の実装`）を書いてください。\n\
-         - **2 行目**は空行にし、**3 行目以降**に本文を **500〜1,000文字程度（3〜5 段落）** で書いてください。\n\
+         - **2 行目**に必ず `TAGS: ` に続けて、その日の出来事・話題を表す自然な日本語の短いタグを **3〜4 個** カンマ区切りで書いてください（`#` 不要・`twitter-diary` やアカウント名は入れない、例: `TAGS: 大学生活, Rust, 料理, 夜更かし`）。\n\
+         - **3 行目**に `MEMORY_UPDATE: ` に続けて、今後の日記や返信で覚えておくべき「お兄ちゃんについての新しい恒久的な事実（趣味・よく遊ぶゲーム・食の好み・口癖・大学や生活リズム・よく出てくる人や話題など）」があれば **1〜2 個の短い箇条書き（なければ `なし`）** で書いてください。天気やその日限りの出来事、すでにメモにある内容は書かないでください。\n\
+         - **4 行目**は空行にし、**5 行目以降**に本文を **500〜1,000文字程度（3〜5 段落）** で書いてください。\n\
          - 時刻表みたいに順番になぞる作業報告はやめて、その日いちばん心が動いた流れを 2〜3 個選んで会話みたいに自然に繋いでください（意味の薄い一言だけの投稿は無理に拾わなくて OK）。\n\
          - 画像が添付されている時は、写真やスクリーンショットに写っている内容（料理や飲み物・ゲーム画面・作業画面・風景や可愛いもの等）も自然に読み取って、妹らしい反応やツッコミ・感想に活かしてください。\n\
          - 専門用語・ネットスラング・過去の経緯（こないだから格闘していた〇〇など）が出る時は、教科書みたいに説明するのではなく、「なんか難しそうな〇〇って仕組みを夜中まで弄っててさ」のように妹目線の自然な言い換えで、背景を知らない読者にも雰囲気が伝わるようにしてください。\n\
@@ -1337,6 +1554,7 @@ fn build_openkodo_user_header(
     tweets: &[TweetItem],
     past: &PastDiaryContext,
     existing_draft: Option<&ExistingDiaryDraft>,
+    memory: &str,
 ) -> String {
     let mut user = if let Some(draft) = existing_draft {
         let new_count = tweets.iter().filter(|t| !draft.contains_tweet(t)).count();
@@ -1347,6 +1565,15 @@ fn build_openkodo_user_header(
     } else {
         format!("対象日: {day}\n本日のツイート件数: {}件\n\n", tweets.len())
     };
+
+    if !memory.trim().is_empty() {
+        user.push_str(&format!(
+            "【ゆいが覚えているお兄ちゃんについてのメモ（非公開・参考用）】\n\
+             ※ メモ自体の存在や私的すぎる表現はそのまま書かず、自然な背景知識として活かしてください。\n\
+             {}\n\n",
+            truncate_chars(memory, MAX_MEMORY_CHARS)
+        ));
+    }
 
     if !past.twitter_diaries.is_empty()
         || !past.regular_diaries.is_empty()
@@ -1441,8 +1668,9 @@ pub fn build_openkodo_user_content(
     tweets: &[TweetItem],
     past: &PastDiaryContext,
     existing_draft: Option<&ExistingDiaryDraft>,
+    memory: &str,
 ) -> (String, serde_json::Value) {
-    let header = build_openkodo_user_header(day, tweets, past, existing_draft);
+    let header = build_openkodo_user_header(day, tweets, past, existing_draft, memory);
     let mut plain_text = header.clone();
     let has_any_images = tweets.iter().any(|t| !t.media_urls.is_empty());
 
@@ -1486,11 +1714,14 @@ pub struct OpenKodoSummaryRequest<'a> {
     pub past: &'a PastDiaryContext,
     pub extra_prompt: &'a str,
     pub existing_draft: Option<&'a ExistingDiaryDraft>,
+    pub memory: &'a str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneratedDiary {
     pub title: String,
+    pub tags: Vec<String>,
+    pub memory_update: Option<String>,
     pub body: String,
 }
 
@@ -1522,7 +1753,7 @@ fn fallback_title_from_tweets(tweets: &[TweetItem]) -> String {
     "お兄ちゃんのTwitter日記".to_string()
 }
 
-/// OpenKodo 応答テキストから 1 行目の `TITLE: ...` と残りの『ゆいの日記』本文を分離する。
+/// OpenKodo 応答テキストから `TITLE:` / `TAGS:` / `MEMORY_UPDATE:` と残りの『ゆいの日記』本文を分離する。
 pub fn parse_generated_diary(raw: &str, tweets: &[TweetItem]) -> Option<GeneratedDiary> {
     let cleaned = strip_think_blocks(raw);
     let lines: Vec<&str> = cleaned.trim().lines().collect();
@@ -1531,24 +1762,71 @@ pub fn parse_generated_diary(raw: &str, tweets: &[TweetItem]) -> Option<Generate
     }
 
     let mut extracted_title: Option<String> = None;
+    let mut extracted_tags: Vec<String> = Vec::new();
+    let mut memory_lines: Vec<String> = Vec::new();
+    let mut in_memory_block = false;
     let mut body_start_idx = 0usize;
 
-    for (idx, line) in lines.iter().enumerate().take(4) {
-        let t = line.trim().trim_start_matches('#').trim();
-        let rest_opt = t
+    for (idx, line) in lines.iter().enumerate().take(10) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "---" {
+            if in_memory_block || extracted_title.is_some() || !extracted_tags.is_empty() {
+                in_memory_block = false;
+                body_start_idx = idx + 1;
+            }
+            continue;
+        }
+        let t = trimmed.trim_start_matches('#').trim();
+        if let Some(rest) = t
             .strip_prefix("TITLE:")
             .or_else(|| t.strip_prefix("TITLE："))
             .or_else(|| t.strip_prefix("title:"))
             .or_else(|| t.strip_prefix("タイトル:"))
-            .or_else(|| t.strip_prefix("タイトル："));
-        if let Some(rest) = rest_opt {
+            .or_else(|| t.strip_prefix("タイトル："))
+        {
+            in_memory_block = false;
             let title = sanitize_diary_title(rest);
             if !title.is_empty() {
                 extracted_title = Some(title);
             }
             body_start_idx = idx + 1;
-            break;
+            continue;
         }
+        if let Some(rest) = t
+            .strip_prefix("TAGS:")
+            .or_else(|| t.strip_prefix("TAGS："))
+            .or_else(|| t.strip_prefix("tags:"))
+            .or_else(|| t.strip_prefix("タグ:"))
+            .or_else(|| t.strip_prefix("タグ："))
+        {
+            in_memory_block = false;
+            extracted_tags = sanitize_ai_tags(rest);
+            body_start_idx = idx + 1;
+            continue;
+        }
+        if let Some(rest) = t
+            .strip_prefix("MEMORY_UPDATE:")
+            .or_else(|| t.strip_prefix("MEMORY_UPDATE："))
+            .or_else(|| t.strip_prefix("memory_update:"))
+            .or_else(|| t.strip_prefix("メモリ更新:"))
+            .or_else(|| t.strip_prefix("メモリ更新："))
+        {
+            let r = rest.trim();
+            if !r.is_empty() && !is_empty_memory_marker(r) {
+                memory_lines.push(r.to_string());
+            }
+            in_memory_block = true;
+            body_start_idx = idx + 1;
+            continue;
+        }
+        if in_memory_block && (trimmed.starts_with("- ") || trimmed.starts_with("・")) {
+            if !is_empty_memory_marker(trimmed) {
+                memory_lines.push(trimmed.to_string());
+            }
+            body_start_idx = idx + 1;
+            continue;
+        }
+        break;
     }
 
     // 区切り線 (`---`) や先頭空行だけ軽く読み飛ばして本文を整える
@@ -1569,7 +1847,17 @@ pub fn parse_generated_diary(raw: &str, tweets: &[TweetItem]) -> Option<Generate
     }
 
     let title = extracted_title.unwrap_or_else(|| fallback_title_from_tweets(tweets));
-    Some(GeneratedDiary { title, body })
+    let memory_update = if memory_lines.is_empty() {
+        None
+    } else {
+        Some(memory_lines.join("\n"))
+    };
+    Some(GeneratedDiary {
+        title,
+        tags: extracted_tags,
+        memory_update,
+        body,
+    })
 }
 
 enum OpenKodoAttemptOutcome {
@@ -1703,6 +1991,7 @@ pub async fn request_openkodo_summary(
         params.tweets,
         params.past,
         params.existing_draft,
+        params.memory,
     );
     let has_images = user_content.is_array();
     let endpoint = format!("{}/chat/completions", params.base_url.trim_end_matches('/'));
@@ -1798,6 +2087,11 @@ pub fn format_twitter_diary_markdown(
     for item in tweets {
         if !tags.iter().any(|t| t.eq_ignore_ascii_case(&item.handle)) {
             tags.push(item.handle.clone());
+        }
+    }
+    for t in &generated.tags {
+        if !tags.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+            tags.push(t.clone());
         }
     }
     let clean_title = if generated.title.trim().is_empty() {
@@ -1946,6 +2240,7 @@ async fn summarize_and_write_day_with_permit(
         has_unlogged_tweet || count_grew_without_urls
     });
 
+    let memory_text = state.twitter_memory.get().content;
     let generated = request_openkodo_summary(
         client,
         &OpenKodoSummaryRequest {
@@ -1957,6 +2252,7 @@ async fn summarize_and_write_day_with_permit(
             past: &past_ctx,
             extra_prompt: &cfg.extra_prompt,
             existing_draft,
+            memory: &memory_text,
         },
     )
     .await?;
@@ -1964,6 +2260,15 @@ async fn summarize_and_write_day_with_permit(
     let markdown = format_twitter_diary_markdown(day, cfg.cutoff_hour, &tweets, &generated);
     write_atomic(&target_path, markdown.as_bytes())
         .map_err(|e| format!("記事ファイルの保存に失敗しました: {e}"))?;
+
+    if cfg.memory_auto_update
+        && let Some(ref mem_update) = generated.memory_update
+        && let Err(err) = state
+            .twitter_memory
+            .apply_update(mem_update, &format!("{day_str} の日記生成から自動追記"))
+    {
+        eprintln!("[twitter-diary] failed to update memory for {day_str}: {err}");
+    }
 
     let info = SummarizedDayInfo {
         generated_at: Utc::now().with_timezone(&jst_offset()).to_rfc3339(),
@@ -2107,6 +2412,9 @@ pub struct TwitterAdminQuery {
     pub queued: Option<String>,
     pub already: Option<String>,
     pub cancelled: Option<String>,
+    pub tags_queued: Option<String>,
+    pub memory_saved: Option<String>,
+    pub memory_queued: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2124,6 +2432,8 @@ pub struct TwitterConfigForm {
     cutoff_hour: String,
     openkodo_model: String,
     extra_prompt: String,
+    #[serde(default)]
+    memory_auto_update: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2162,6 +2472,18 @@ pub async fn show_twitter_admin(
         Some((
             "ok",
             format!("バックグラウンド生成キューを全停止しました（解除: {count} 件）。"),
+        ))
+    } else if let Some(ref count) = query.tags_queued {
+        Some((
+            "ok",
+            format!("過去日記 {count} 件の AI タグ補完をバックグラウンドで開始しました。"),
+        ))
+    } else if query.memory_saved.as_deref() == Some("1") {
+        Some(("ok", "ゆいの共有メモリ（非公開）を保存しました。".to_string()))
+    } else if query.memory_queued.as_deref() == Some("1") {
+        Some((
+            "ok",
+            "既存の日記から初期メモリの生成をバックグラウンドで開始しました。".to_string(),
         ))
     } else {
         query.generated.as_ref().map(|day| {
@@ -2219,6 +2541,7 @@ pub async fn post_save_twitter_config(
         cutoff_hour,
         openkodo_model: form.openkodo_model.trim().to_string(),
         extra_prompt: form.extra_prompt.trim().to_string(),
+        memory_auto_update: form.memory_auto_update.is_some(),
     };
 
     if let Err(err) = state.twitter_config.save(next) {
@@ -2559,6 +2882,432 @@ pub async fn post_cancel_all_twitter_jobs(
     Redirect::to(&format!("/_admin/twitter?cancelled={cleared}")).into_response()
 }
 
+fn collect_twitter_diary_files_missing_tags(
+    content_dir: &Path,
+    configured_handles: &[String],
+) -> Vec<PathBuf> {
+    let twitter_dir = content_dir.join("twitter");
+    let Ok(entries) = fs::read_dir(&twitter_dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_valid_diary_date(stem) {
+            continue;
+        }
+        if let Ok(md) = fs::read_to_string(&path)
+            && diary_needs_ai_tags(&md, configured_handles)
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+}
+
+async fn request_openkodo_tags_for_diary(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    title: &str,
+    prose: &str,
+) -> Result<Vec<String>, String> {
+    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let system = "あなたは日記のタグ付け担当です。\n\
+        与えられた日記のタイトルと本文から、話題を表す自然な日本語の短いタグを **3〜4 個** 選んでください。\n\
+        ルール:\n\
+        - 1 行で `TAGS: タグ1, タグ2, タグ3` の形式だけ出力する\n\
+        - `#` や `twitter-diary`、アカウント名、括弧は入れない\n\
+        - 抽象的すぎる「日記」「雑談」より、具体的な話題（ゲーム名・技術名・料理・大学生活・イベント等）を優先する";
+    let user = format!("タイトル: {title}\n本文:\n{}", truncate_chars(prose, 1200));
+    let payload = serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ],
+        "temperature": 0.3,
+        "max_tokens": 1024,
+        "reasoning_effort": "none"
+    });
+
+    let resp = client
+        .post(&endpoint)
+        .bearer_auth(api_key)
+        .timeout(StdDuration::from_secs(60))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("通信失敗: {e}"))?;
+    let status = resp.status();
+    let raw_text = resp.text().await.map_err(|e| format!("読込失敗: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    let parsed: OpenKodoChatResponse =
+        serde_json::from_str(&raw_text).map_err(|e| format!("JSON 解析失敗: {e}"))?;
+    let content = parsed
+        .choices
+        .and_then(|mut c| c.pop())
+        .and_then(|c| c.message)
+        .and_then(|m| m.content)
+        .and_then(|v| extract_openkodo_content(&v))
+        .ok_or_else(|| "空の応答".to_string())?;
+    let cleaned = strip_think_blocks(&content);
+    let line = cleaned
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let body = line
+        .strip_prefix("TAGS:")
+        .or_else(|| line.strip_prefix("TAGS："))
+        .or_else(|| line.strip_prefix("tags:"))
+        .or_else(|| line.strip_prefix("タグ:"))
+        .or_else(|| line.strip_prefix("タグ："))
+        .unwrap_or(line);
+    let tags = sanitize_ai_tags(body);
+    if tags.is_empty() {
+        return Err("有効なタグが抽出できませんでした".to_string());
+    }
+    Ok(tags)
+}
+
+/// `POST /_admin/twitter/backfill-tags` — AI タグ未付与の過去 Twitter 日記すべてに 3〜4 個のタグを補完する。
+pub async fn post_backfill_twitter_tags(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    axum::extract::Form(form): axum::extract::Form<CancelAllJobsForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::FORBIDDEN,
+            "CSRF エラー",
+            "不正なリクエスト（CSRF トークン不一致）です。",
+        );
+    }
+    if state.twitter_env.openkodo_api_key.is_none() {
+        return render_twitter_admin_page(
+            &state,
+            &session,
+            Some((
+                "error",
+                "OPENKODO_API_KEY が未設定のためタグ生成できません。".to_string(),
+            )),
+        );
+    }
+
+    let cfg = state.twitter_config.get();
+    let targets = collect_twitter_diary_files_missing_tags(&state.content_dir, &cfg.handles);
+    if targets.is_empty() {
+        return Redirect::to("/_admin/twitter?tags_queued=0").into_response();
+    }
+    let Some(epoch) = state
+        .twitter_jobs
+        .try_claim(TAG_BACKFILL_JOB_KEY, TwitterJobState::Running)
+    else {
+        return render_twitter_admin_page(
+            &state,
+            &session,
+            Some(("ok", "過去日記のタグ補完はすでに実行中です。".to_string())),
+        );
+    };
+
+    let count = targets.len();
+    let mut cancel_rx = state.twitter_jobs.subscribe_cancel();
+    let task_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _guard = JobActiveGuard {
+            state: Arc::clone(&task_state),
+            day: TAG_BACKFILL_JOB_KEY.to_string(),
+            epoch,
+        };
+        let Some(api_key) = task_state.twitter_env.openkodo_api_key.as_deref() else {
+            return;
+        };
+        let model = task_state.twitter_config.get().openkodo_model;
+        let base_url = task_state.twitter_env.openkodo_base_url.clone();
+        let client = task_state.twitter_jobs.client().clone();
+
+        for path in targets {
+            if task_state.twitter_jobs.current_epoch() != epoch {
+                break;
+            }
+            let Ok(md) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let title = extract_title(&md).unwrap_or_default();
+            let prose = extract_twitter_diary_prose_full(&md);
+            if prose.is_empty() {
+                continue;
+            }
+
+            let _permit = tokio::select! {
+                _ = cancel_rx.changed() => break,
+                res = task_state.twitter_jobs.semaphore.acquire() => match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            };
+            let res = tokio::select! {
+                _ = cancel_rx.changed() => break,
+                r = request_openkodo_tags_for_diary(&client, &base_url, api_key, &model, &title, &prose) => r,
+            };
+            match res {
+                Ok(tags) => {
+                    let updated = merge_tags_into_diary_markdown(&md, &tags);
+                    if let Err(err) = write_atomic(&path, updated.as_bytes()) {
+                        eprintln!("[twitter-diary] tag backfill write failed {:?}: {err}", path);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[twitter-diary] tag backfill failed {:?}: {err}", path);
+                }
+            }
+        }
+    });
+
+    Redirect::to(&format!("/_admin/twitter?tags_queued={count}")).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SaveTwitterMemoryForm {
+    csrf_token: String,
+    #[serde(default)]
+    content: String,
+}
+
+/// `POST /_admin/twitter/memory` — 非公開の共有メモリを手動で保存・編集する。
+pub async fn post_save_twitter_memory(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    axum::extract::Form(form): axum::extract::Form<SaveTwitterMemoryForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::FORBIDDEN,
+            "CSRF エラー",
+            "不正なリクエスト（CSRF トークン不一致）です。",
+        );
+    }
+
+    if let Err(err) = state
+        .twitter_memory
+        .save(&form.content, Some("管理画面から手動保存".to_string()))
+    {
+        return render_twitter_admin_page(
+            &state,
+            &session,
+            Some(("error", format!("メモリの保存に失敗しました: {err}"))),
+        );
+    }
+    Redirect::to("/_admin/twitter?memory_saved=1").into_response()
+}
+
+fn collect_memory_corpus(content_dir: &Path) -> String {
+    let mut sections = Vec::new();
+    let mut total_chars = 0usize;
+    let budget = 18_000usize;
+
+    let mut add_dir = |subdir: &str, max_files: usize, per_file_chars: usize, label: &str| {
+        let dir = content_dir.join(subdir);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem == "index" {
+                continue;
+            }
+            files.push((stem.to_string(), path));
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (stem, path) in files.into_iter().take(max_files) {
+            if total_chars >= budget {
+                break;
+            }
+            let Ok(md) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let title = extract_title(&md).unwrap_or_else(|| stem.clone());
+            let body = if subdir == "twitter" {
+                extract_twitter_diary_prose_full(&md)
+            } else {
+                clean_regular_diary_excerpt(&md)
+            };
+            if body.is_empty() {
+                continue;
+            }
+            let excerpt = truncate_chars(&body, per_file_chars);
+            let block = format!("[{label} {stem}] {title}\n{excerpt}\n");
+            total_chars += block.chars().count();
+            sections.push(block);
+        }
+    };
+
+    add_dir("diary", 20, 450, "通常日記");
+    add_dir("twitter", 60, 260, "Twitter日記");
+    sections.join("\n")
+}
+
+/// `POST /_admin/twitter/memory/init` — 今ある日記（通常日記＋Twitter 日記）から非公開の初期メモリを生成する。
+pub async fn post_init_twitter_memory(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    axum::extract::Form(form): axum::extract::Form<CancelAllJobsForm>,
+) -> Response {
+    let session = match require_admin(&state, &cookies) {
+        Ok(s) => s,
+        Err(redir) => return redir.into_response(),
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return render_message_page(
+            &state,
+            Some(&session),
+            StatusCode::FORBIDDEN,
+            "CSRF エラー",
+            "不正なリクエスト（CSRF トークン不一致）です。",
+        );
+    }
+    if state.twitter_env.openkodo_api_key.is_none() {
+        return render_twitter_admin_page(
+            &state,
+            &session,
+            Some((
+                "error",
+                "OPENKODO_API_KEY が未設定のためメモリ生成できません。".to_string(),
+            )),
+        );
+    }
+
+    let corpus = collect_memory_corpus(&state.content_dir);
+    if corpus.trim().is_empty() {
+        return render_twitter_admin_page(
+            &state,
+            &session,
+            Some((
+                "error",
+                "学習元にできる既存の日記がまだありません。".to_string(),
+            )),
+        );
+    }
+    let Some(epoch) = state
+        .twitter_jobs
+        .try_claim(MEMORY_INIT_JOB_KEY, TwitterJobState::Running)
+    else {
+        return render_twitter_admin_page(
+            &state,
+            &session,
+            Some(("ok", "初期メモリの生成はすでに実行中です。".to_string())),
+        );
+    };
+
+    let mut cancel_rx = state.twitter_jobs.subscribe_cancel();
+    let task_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _guard = JobActiveGuard {
+            state: Arc::clone(&task_state),
+            day: MEMORY_INIT_JOB_KEY.to_string(),
+            epoch,
+        };
+        let Some(api_key) = task_state.twitter_env.openkodo_api_key.as_deref() else {
+            return;
+        };
+        let model = task_state.twitter_config.get().openkodo_model;
+        let endpoint = format!(
+            "{}/chat/completions",
+            task_state.twitter_env.openkodo_base_url.trim_end_matches('/')
+        );
+        let system = "あなたは『結衣（ゆい）』の記憶ノート整理係です。\n\
+            与えられた過去の日記（通常日記・Twitter 日記）から、今後の日記や返信で覚えておくと自然な「お兄ちゃんについての恒久的な情報（非公開）」だけを箇条書きで簡潔にまとめてください。\n\
+            ルール:\n\
+            - 天気やその日限りの細かい出来事ではなく、継続的な特徴（性格・生活リズム・大学や技術分野・よく遊ぶゲーム・好きな食べ物・口癖・よく出てくる場所や話題など）に絞る\n\
+            - 書かれていないことは絶対に推測・捏造しない\n\
+            - 1 行につき `- ` から始まる箇条書きで、合計 1,500 文字以内に収める\n\
+            - 前置きや説明は書かず箇条書きだけ出力する";
+        let payload = serde_json::json!({
+            "model": model,
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": format!("【既存の日記】\n{corpus}") }
+            ],
+            "temperature": 0.3,
+            "max_tokens": 4096
+        });
+
+        let _permit = tokio::select! {
+            _ = cancel_rx.changed() => return,
+            res = task_state.twitter_jobs.semaphore.acquire() => match res {
+                Ok(p) => p,
+                Err(_) => return,
+            }
+        };
+        let resp = tokio::select! {
+            _ = cancel_rx.changed() => return,
+            r = task_state.twitter_jobs.client().post(&endpoint).bearer_auth(api_key).timeout(StdDuration::from_secs(120)).json(&payload).send() => r,
+        };
+        let Ok(resp) = resp else {
+            eprintln!("[twitter-diary] memory init request failed");
+            return;
+        };
+        if !resp.status().is_success() {
+            eprintln!("[twitter-diary] memory init HTTP {}", resp.status());
+            return;
+        }
+        let Ok(raw_text) = resp.text().await else {
+            return;
+        };
+        let Ok(parsed) = serde_json::from_str::<OpenKodoChatResponse>(&raw_text) else {
+            return;
+        };
+        let Some(content) = parsed
+            .choices
+            .and_then(|mut c| c.pop())
+            .and_then(|c| c.message)
+            .and_then(|m| m.content)
+            .and_then(|v| extract_openkodo_content(&v))
+        else {
+            eprintln!("[twitter-diary] memory init returned empty content");
+            return;
+        };
+        let cleaned = strip_think_blocks(&content).trim().to_string();
+        if !cleaned.is_empty() {
+            let _ = task_state
+                .twitter_memory
+                .save(&cleaned, Some("既存日記から初期生成".to_string()));
+        }
+    });
+
+    Redirect::to("/_admin/twitter?memory_queued=1").into_response()
+}
+
 fn render_twitter_admin_page(
     state: &AppState,
     session: &AdminSession,
@@ -2619,7 +3368,10 @@ fn render_twitter_admin_page(
     let quotes_checked = if cfg.include_quotes { " checked" } else { "" };
     let replies_checked = if cfg.include_replies { " checked" } else { "" };
     let retweets_checked = if cfg.include_retweets { " checked" } else { "" };
+    let memory_auto_checked = if cfg.memory_auto_update { " checked" } else { "" };
     let handles_text = cfg.handles.join(", ");
+    let memory = state.twitter_memory.get();
+    let tagless_count = collect_twitter_diary_files_missing_tags(&state.content_dir, &cfg.handles).len();
 
     body.push_str(&format!(
         "<h3>収集・まとめ設定（拡張機能へ自動同期）</h3>\n\
@@ -2631,7 +3383,8 @@ fn render_twitter_admin_page(
          <p>\n\
            <label class=\"check-label\"><input type=\"checkbox\" name=\"include_quotes\" value=\"1\"{quotes_checked}> 引用ツイート（引用元の本文/リンク）を含める</label><br>\n\
            <label class=\"check-label\"><input type=\"checkbox\" name=\"include_replies\" value=\"1\"{replies_checked}> リプライを含める</label><br>\n\
-           <label class=\"check-label\"><input type=\"checkbox\" name=\"include_retweets\" value=\"1\"{retweets_checked}> リポスト (RT) を含める</label>\n\
+           <label class=\"check-label\"><input type=\"checkbox\" name=\"include_retweets\" value=\"1\"{retweets_checked}> リポスト (RT) を含める</label><br>\n\
+           <label class=\"check-label\"><input type=\"checkbox\" name=\"memory_auto_update\" value=\"1\"{memory_auto_checked}> 日記生成時に共有メモリ（非公開）を自動で追記更新する</label>\n\
          </p>\n\
          <p><label for=\"tw-cutoff\">1日の区切り時刻（JST・0〜23 時）:</label><br>\n\
          <input id=\"tw-cutoff\" type=\"number\" name=\"cutoff_hour\" min=\"0\" max=\"23\" value=\"{}\"> 時 \
@@ -2647,6 +3400,37 @@ fn render_twitter_admin_page(
         cfg.cutoff_hour,
         escape_html(&cfg.openkodo_model),
         escape_html(&cfg.extra_prompt),
+    ));
+
+    let memory_meta = match (memory.updated_at.as_deref(), memory.source_note.as_deref()) {
+        (Some(ts), Some(note)) => format!("最終更新: {}（{}）", escape_html(ts), escape_html(note)),
+        (Some(ts), None) => format!("最終更新: {}", escape_html(ts)),
+        _ => "まだ未作成です（「既存の日記から初期メモリを生成」を押すと作成できます）".to_string(),
+    };
+    body.push_str(&format!(
+        "<h3>ゆいの共有メモリ（非公開・日記＆自動返信で参照）</h3>\n\
+         <form class=\"cms-form\" method=\"post\" action=\"/_admin/twitter/memory\">\n\
+         <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
+         <p><small>※ <code>data/twitter_memory.json</code> に非公開で保存され、サイト上には公開されません。最大 {MAX_MEMORY_CHARS} 文字。コメント欄からは書き換えられません。</small><br>\n\
+         <small>{memory_meta}</small></p>\n\
+         <p><textarea id=\"tw-memory\" name=\"content\" rows=\"8\" cols=\"64\" maxlength=\"{MAX_MEMORY_CHARS}\" placeholder=\"- よく遊ぶゲーム: ...\">{}</textarea></p>\n\
+         <p><input type=\"submit\" value=\"メモリを保存\"></p>\n\
+         </form>\n\
+         <form class=\"cms-form\" method=\"post\" action=\"/_admin/twitter/memory/init\" onsubmit=\"return confirm('既存の日記から初期メモリを生成して上書きしますか？');\">\n\
+         <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
+         <p><button type=\"submit\">既存の日記から初期メモリを生成（/再生成）</button></p>\n\
+         </form>\n\
+         <h3>過去日記の AI タグ補完</h3>\n\
+         <form class=\"cms-form\" method=\"post\" action=\"/_admin/twitter/backfill-tags\">\n\
+         <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">\n\
+         <p>AI タグ未付与の過去 Twitter 日記: <strong>{tagless_count}</strong> 件 \
+         <button type=\"submit\"{}>未付与分をすべてタグ付け（テキストのみ・軽量）</button></p>\n\
+         </form>\n",
+        escape_html(&session.csrf_token),
+        escape_html(&memory.content),
+        escape_html(&session.csrf_token),
+        escape_html(&session.csrf_token),
+        if tagless_count == 0 { " disabled" } else { "" },
     ));
 
     body.push_str(&format!(

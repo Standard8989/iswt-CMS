@@ -49,7 +49,10 @@ use crate::{
     comments::{CommentsState, SmtpNotifyConfig},
     counter::CounterState,
     site::{SiteConfigState, SiteLayoutState},
-    twitter::{TwitterConfigState, TwitterInboxState, TwitterJobQueue, TwitterRuntimeEnv},
+    twitter::{
+        TwitterConfigState, TwitterInboxState, TwitterJobQueue, TwitterMemoryState,
+        TwitterRuntimeEnv,
+    },
 };
 
 /// アプリケーション全体で共有する設定・状態。
@@ -66,6 +69,7 @@ pub struct AppState {
     pub twitter_env: TwitterRuntimeEnv,
     pub twitter_config: TwitterConfigState,
     pub twitter_inbox: TwitterInboxState,
+    pub twitter_memory: TwitterMemoryState,
     pub twitter_jobs: TwitterJobQueue,
     pub comments: CommentsState,
 }
@@ -129,6 +133,7 @@ async fn main() {
     let twitter_env = TwitterRuntimeEnv::load_from_env();
     let twitter_config = TwitterConfigState::load(PathBuf::from("data/twitter_config.json"), &twitter_env);
     let twitter_inbox = TwitterInboxState::load(PathBuf::from("data/twitter_inbox.json"));
+    let twitter_memory = TwitterMemoryState::load(PathBuf::from("data/twitter_memory.json"));
     let twitter_jobs = TwitterJobQueue::new(twitter_env.openkodo_max_concurrency);
     let smtp = SmtpNotifyConfig::load_from_env();
     if !smtp.is_configured() {
@@ -151,6 +156,7 @@ async fn main() {
         twitter_env,
         twitter_config,
         twitter_inbox,
+        twitter_memory,
         twitter_jobs,
         comments,
     });
@@ -227,6 +233,18 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/_admin/twitter/cancel-all",
             post(twitter::post_cancel_all_twitter_jobs),
+        )
+        .route(
+            "/_admin/twitter/backfill-tags",
+            post(twitter::post_backfill_twitter_tags),
+        )
+        .route(
+            "/_admin/twitter/memory",
+            post(twitter::post_save_twitter_memory),
+        )
+        .route(
+            "/_admin/twitter/memory/init",
+            post(twitter::post_init_twitter_memory),
         )
         // コメント投稿・管理
         .route("/_comments/post", post(comments::post_submit_comment))
