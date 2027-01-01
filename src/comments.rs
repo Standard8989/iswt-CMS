@@ -177,6 +177,9 @@ pub struct CommentItem {
     pub created_at: String,
     #[serde(default)]
     pub is_ai_reply: bool,
+    /// 投稿元 IP アドレス（管理画面 `/_admin/comments` 専用。公開 HTML・AI 入力には絶対に出さない）。
+    #[serde(default)]
+    pub author_ip: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -186,6 +189,8 @@ pub struct BlockedSpamEntry {
     pub preview: String,
     pub reason: String,
     pub blocked_at: String,
+    #[serde(default)]
+    pub author_ip: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -291,6 +296,7 @@ impl CommentsState {
         author: ParsedCommentAuthor,
         body: String,
         is_ai_reply: bool,
+        author_ip: Option<String>,
     ) -> Result<CommentItem, String> {
         let mut guard = self.inner.lock().expect("comments mutex poisoned");
 
@@ -323,6 +329,7 @@ impl CommentsState {
             body,
             created_at: Utc::now().with_timezone(&jst_offset()).to_rfc3339(),
             is_ai_reply,
+            author_ip,
         };
         guard
             .by_slug
@@ -352,7 +359,14 @@ impl CommentsState {
         Ok(removed)
     }
 
-    pub fn record_blocked_spam(&self, slug: &str, author: &str, body: &str, reason: &str) {
+    pub fn record_blocked_spam(
+        &self,
+        slug: &str,
+        author: &str,
+        body: &str,
+        reason: &str,
+        author_ip: Option<String>,
+    ) {
         let mut guard = self.inner.lock().expect("comments mutex poisoned");
         guard.blocked_spam.insert(
             0,
@@ -362,6 +376,7 @@ impl CommentsState {
                 preview: truncate_chars(&body.replace('\n', " "), 120),
                 reason: truncate_chars(reason, 120),
                 blocked_at: Utc::now().with_timezone(&jst_offset()).to_rfc3339(),
+                author_ip,
             },
         );
         guard.blocked_spam.truncate(MAX_BLOCKED_SPAM_LOG);
@@ -546,7 +561,7 @@ fn client_ip_from_headers(headers: &HeaderMap) -> String {
     headers
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
+        .map(|s| truncate_chars(&sanitize_header_line(s), 64))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "local".to_string())
 }
@@ -867,6 +882,7 @@ async fn generate_and_post_yui_reply(
             ParsedCommentAuthor::plain("ゆい"),
             clean,
             true,
+            None,
         )?;
     Ok(())
 }
@@ -1217,6 +1233,8 @@ pub async fn post_submit_comment(
         return (StatusCode::NOT_FOUND, "Page not found").into_response();
     };
 
+    let client_ip = client_ip_from_headers(&headers);
+
     // ハニーポットに値が入っていたらボット判定（OpenKodo API も呼ばず即拒否）
     if !form.website.trim().is_empty() {
         let safe_hp_author = sanitize_display_name(
@@ -1225,9 +1243,13 @@ pub async fn post_submit_comment(
                 .map(|(n, _)| n)
                 .unwrap_or(&form.author),
         );
-        state
-            .comments
-            .record_blocked_spam(&slug, &safe_hp_author, &form.body, "ハニーポット入力");
+        state.comments.record_blocked_spam(
+            &slug,
+            &safe_hp_author,
+            &form.body,
+            "ハニーポット入力",
+            Some(client_ip),
+        );
         return redirect_back_to_comments(&slug, "comment_err=spam", "comment-form");
     }
 
@@ -1255,23 +1277,26 @@ pub async fn post_submit_comment(
 
     let session = current_session(&state, &cookies);
     if session.is_none() && !author.is_admin_cap {
-        let client_ip = client_ip_from_headers(&headers);
         if !state.comments.check_and_record_rate_limit(&client_ip) {
             return redirect_back_to_comments(&slug, "comment_err=rate", "comment-form");
         }
 
         let author_label = format_author_plain(&author.name, author.trip.as_deref(), false);
         if let Some(reason) = check_comment_spam(&state, &author_label, &body).await {
-            state
-                .comments
-                .record_blocked_spam(&slug, &author_label, &body, &reason);
+            state.comments.record_blocked_spam(
+                &slug,
+                &author_label,
+                &body,
+                &reason,
+                Some(client_ip),
+            );
             return redirect_back_to_comments(&slug, "comment_err=spam", "comment-form");
         }
     }
 
     let saved = match state
         .comments
-        .add_comment(&slug, requested_parent_id, author, body, false)
+        .add_comment(&slug, requested_parent_id, author, body, false, Some(client_ip))
     {
         Ok(item) => item,
         Err(msg) if msg.contains("返信先") => {
@@ -1380,7 +1405,7 @@ pub async fn show_comments_admin(
         body.push_str("<p>まだコメントはありません。</p>\n");
     } else {
         body.push_str(
-            "<table>\n<thead><tr><th>ID</th><th>ページ</th><th>投稿者</th><th>本文</th><th>操作</th></tr></thead>\n<tbody>\n",
+            "<table>\n<thead><tr><th>ID</th><th>ページ</th><th>投稿者</th><th>IP</th><th>本文</th><th>操作</th></tr></thead>\n<tbody>\n",
         );
         for c in all_comments.iter().take(200) {
             let reply_tag = match c.reply_to_id {
@@ -1388,12 +1413,18 @@ pub async fn show_comments_admin(
                 None => String::new(),
             };
             let author_label = format_comment_author_plain(c);
+            let ip_cell = match c.author_ip.as_deref() {
+                Some(ip) => format!("<code>{}</code>", escape_html(ip)),
+                None if c.is_ai_reply => "<small>AI</small>".to_string(),
+                None => "<small>-</small>".to_string(),
+            };
             let preview = truncate_chars(&c.body.replace('\n', " "), 90);
             body.push_str(&format!(
                 "<tr>\n\
                  <td><code>#{}</code>{reply_tag}</td>\n\
                  <td><a href=\"/{}.html#comment-{}\">{}</a></td>\n\
                  <td>{}<br><small>{}</small></td>\n\
+                 <td>{ip_cell}</td>\n\
                  <td>{}</td>\n\
                  <td>\n\
                    <form class=\"inline-form\" method=\"post\" action=\"/_admin/comments/delete\">\n\
@@ -1426,8 +1457,12 @@ pub async fn show_comments_admin(
     } else {
         body.push_str("<ul>\n");
         for b in &data.blocked_spam {
+            let ip_tag = match b.author_ip.as_deref() {
+                Some(ip) => format!(" (<code>{}</code>)", escape_html(ip)),
+                None => String::new(),
+            };
             body.push_str(&format!(
-                "<li><code>{}</code> [{}] <strong>{}</strong>: {} <small>（理由: {}）</small></li>\n",
+                "<li><code>{}</code> [{}] <strong>{}</strong>{ip_tag}: {} <small>（理由: {}）</small></li>\n",
                 escape_html(&format_display_time(&b.blocked_at)),
                 escape_html(&b.slug),
                 escape_html(&b.author),

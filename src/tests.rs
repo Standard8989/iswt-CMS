@@ -3019,6 +3019,8 @@ async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
     assert!(about_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;<br>\n2行目"));
     assert_eq!(about_html.matches("class=\"comment-replies\"").count(), 1);
     assert!(about_html.contains("&gt;&gt;#2 A"));
+    assert!(!about_html.contains("203.0.113.12"));
+    assert!(!about_html.contains("203.0.113.10"));
 
     // 4. Twitter 日記にコメントすると裏でゆいの自動返信が 1 段返信として付く
     let (status, headers, _) = send_comment_post_with_ip(
@@ -3191,6 +3193,11 @@ async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
     let (status, admin_html) = send_get(&app, "/_admin/comments", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(admin_html.contains("通りすがり"));
+    assert!(admin_html.contains("<th>IP</th>"));
+    assert!(admin_html.contains("<code>203.0.113.12</code>"));
+    assert!(admin_html.contains("<code>203.0.113.10</code>"));
+    assert!(admin_html.contains("<code>203.0.113.11</code>"));
+    assert!(admin_html.contains("<small>AI</small>"));
     assert!(admin_html.contains("カジノ宣伝スパム"));
 
     let (status, headers, _) = send_form_post(
@@ -3477,6 +3484,7 @@ async fn comments_tripcode_anti_spoof_and_admin_cap_work() {
     assert!(!about_html.contains(admin_key));
     assert!(!about_html.contains("data-author=\"読者#"));
     assert!(!about_html.contains("data-author=\"standard#"));
+    assert!(!about_html.contains("198.51.100.55"));
 
     // Twitter 日記で管理者トリップ投稿すると、ゆいの自動返信プロンプトに「お兄ちゃん本人！」が渡り生キーは渡らない
     let (st, hdrs, _) = send_comment_post_with_ip(
