@@ -3564,3 +3564,236 @@ async fn comments_tripcode_anti_spoof_and_admin_cap_work() {
         Some(compute_tripcode(admin_key).as_str())
     );
 }
+
+#[tokio::test]
+async fn twitter_archive_import_chunk_and_generate_batch_work() {
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            axum::Json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "タイトル: アーカイブの日\n\n今日は過去のツイートを振り返ったよ！"
+                    }
+                }]
+            }))
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+    let mock_base = format!("http://{mock_addr}/v1");
+
+    let ((app, _guard, content_dir), state) = setup_test_app_with_twitter(
+        true,
+        Some("arch-token"),
+        Some(&mock_base),
+        Some("arch-openkodo-key"),
+    );
+
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&app).await;
+
+    // 1. 管理画面にインポート UI が出力される
+    let (status, admin_html) = send_get(&app, "/_admin/twitter", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(admin_html.contains("id=\"tw-archive-importer\""));
+    assert!(admin_html.contains("id=\"tw-imp-run\""));
+    assert!(admin_html.contains("id=\"tw-imp-gen-only\""));
+    assert!(admin_html.contains("function parseTweetsJs"));
+
+    let post_json = |uri: &'static str, ck: Option<&str>, body: serde_json::Value| {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(c) = ck {
+            b = b.header(header::COOKIE, c);
+        }
+        send_request(&app, b.body(Body::from(body.to_string())).unwrap())
+    };
+
+    // 2. 未ログイン・CSRF 不正・対象ハンドル未登録の防御
+    let (st, _, _) = post_json(
+        "/_admin/twitter/import-chunk",
+        None,
+        serde_json::json!({ "csrf_token": "x", "tweets": [] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, _) = post_json(
+        "/_admin/twitter/import-chunk",
+        Some(&cookie),
+        serde_json::json!({ "csrf_token": "wrong", "tweets": [] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, err_body) = post_json(
+        "/_admin/twitter/import-chunk",
+        Some(&cookie),
+        serde_json::json!({ "csrf_token": csrf, "tweets": [] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(err_body.contains("対象ハンドル"));
+
+    // 3. 2 アカウント分のハンドルを登録してバッチ取り込み
+    let (st, _, _) = send_form_post(
+        &app,
+        "/_admin/twitter",
+        Some(&cookie),
+        &[
+            ("csrf_token", &csrf),
+            ("enabled", "1"),
+            ("handles", "acct_a, acct_b"),
+            ("include_quotes", "1"),
+            ("cutoff_hour", "7"),
+            ("openkodo_model", "deepseek-v4.1-flash-1214"),
+            ("extra_prompt", ""),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+
+    let chunk_payload = serde_json::json!({
+        "csrf_token": csrf,
+        "source_label": "archive",
+        "tweets": [
+            {
+                "id": "1001",
+                "handle": "acct_a",
+                "text": "範囲外の投稿",
+                "created_at": "2026-11-30T08:00:00+09:00",
+                "url": "https://x.com/acct_a/status/1001",
+                "media_urls": []
+            },
+            {
+                "id": "1002",
+                "handle": "acct_a",
+                "text": "12月1日の投稿",
+                "created_at": "2026-12-01T10:00:00+09:00",
+                "url": "https://x.com/acct_a/status/1002",
+                "is_quote": true,
+                "quoted_author": "someone",
+                "quoted_url": "https://x.com/someone/status/9999",
+                "media_urls": ["https://pbs.twimg.com/media/abc.jpg"]
+            },
+            {
+                "id": "1003",
+                "handle": "acct_b",
+                "text": "12月2日早朝は12月1日枠(JST 07:00区切り)",
+                "created_at": "2026-12-02T05:30:00+09:00",
+                "url": "https://x.com/acct_b/status/1003",
+                "media_urls": []
+            },
+            {
+                "id": "1004",
+                "handle": "acct_b",
+                "text": "12月2日の投稿",
+                "created_at": "2026-12-02T09:00:00+09:00",
+                "url": "https://x.com/acct_b/status/1004",
+                "media_urls": []
+            },
+            {
+                "id": "1005",
+                "handle": "other_user",
+                "text": "対象外ハンドル",
+                "created_at": "2026-12-02T10:00:00+09:00",
+                "media_urls": []
+            },
+            {
+                "id": "1006",
+                "handle": "acct_a",
+                "text": "リプライは除外",
+                "created_at": "2026-12-02T10:05:00+09:00",
+                "is_reply": true,
+                "media_urls": []
+            }
+        ]
+    });
+
+    let (st, _, resp_body) = post_json("/_admin/twitter/import-chunk", Some(&cookie), chunk_payload.clone()).await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: serde_json::Value = serde_json::from_str(&resp_body).unwrap();
+    assert_eq!(resp["accepted"], 4);
+    assert_eq!(resp["duplicates"], 0);
+    assert_eq!(resp["rejected"], 2);
+    assert_eq!(
+        resp["affected_days"],
+        serde_json::json!(["2026-11-30", "2026-12-01", "2026-12-02"])
+    );
+
+    // 同じバッチを再送すると重複扱い
+    let (st, _, resp_body2) = post_json("/_admin/twitter/import-chunk", Some(&cookie), chunk_payload).await;
+    assert_eq!(st, StatusCode::OK);
+    let resp2: serde_json::Value = serde_json::from_str(&resp_body2).unwrap();
+    assert_eq!(resp2["accepted"], 0);
+    assert_eq!(resp2["duplicates"], 4);
+    assert_eq!(resp2["rejected"], 2);
+
+    assert_eq!(
+        state.twitter_inbox.snapshot().tweets[0].source_browser.as_deref(),
+        Some("archive")
+    );
+
+    // 4. 不正な期間（開始日 > 終了日）は 400
+    let (st, _, _) = post_json(
+        "/_admin/twitter/generate-batch",
+        Some(&cookie),
+        serde_json::json!({
+            "csrf_token": csrf,
+            "start_day": "2026-12-05",
+            "end_day": "2026-12-01"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5. 期間指定バッチ生成（2026-12-01 〜 2026-12-02 のみ実行され、11-30 は生成されない）
+    let (st, _, gen_body) = post_json(
+        "/_admin/twitter/generate-batch",
+        Some(&cookie),
+        serde_json::json!({
+            "csrf_token": csrf,
+            "start_day": "2026-12-01",
+            "end_day": "2026-12-02",
+            "skip_up_to_date": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let gen_resp: serde_json::Value = serde_json::from_str(&gen_body).unwrap();
+    assert_eq!(gen_resp["queued"], 2);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if content_dir.join("twitter/2026-12-01.md").exists()
+            && content_dir.join("twitter/2026-12-02.md").exists()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for batch diaries");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!content_dir.join("twitter/2026-11-30.md").exists());
+
+    // 6. 完了後に同じ期間を `skip_up_to_date: true` で再投入すると両方スキップ
+    let (st, _, gen_body2) = post_json(
+        "/_admin/twitter/generate-batch",
+        Some(&cookie),
+        serde_json::json!({
+            "csrf_token": csrf,
+            "start_day": "2026-12-01",
+            "end_day": "2026-12-02",
+            "skip_up_to_date": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let gen2: serde_json::Value = serde_json::from_str(&gen_body2).unwrap();
+    assert_eq!(gen2["queued"], 0);
+    assert_eq!(gen2["skipped_up_to_date"], 2);
+}

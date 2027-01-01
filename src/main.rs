@@ -216,6 +216,14 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/_admin/twitter/generate",
             post(twitter::post_generate_twitter_day),
         )
+        .route(
+            "/_admin/twitter/import-chunk",
+            post(twitter::post_import_twitter_chunk),
+        )
+        .route(
+            "/_admin/twitter/generate-batch",
+            post(twitter::post_generate_twitter_batch),
+        )
         // コメント投稿・管理
         .route("/_comments/post", post(comments::post_submit_comment))
         .route("/_admin/comments", get(comments::show_comments_admin))

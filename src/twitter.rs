@@ -11,7 +11,7 @@
 //!   必要なデータだけクローン（スナップショット取得）してからロックを解放するのが鉄則だよ。
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -2200,6 +2200,267 @@ pub async fn post_generate_twitter_day(
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+pub struct ImportChunkRequest {
+    pub csrf_token: String,
+    #[serde(default)]
+    pub source_label: Option<String>,
+    pub tweets: Vec<IncomingTweet>,
+}
+
+#[derive(Serialize)]
+pub struct ImportChunkResponse {
+    pub accepted: usize,
+    pub duplicates: usize,
+    pub rejected: usize,
+    pub affected_days: Vec<String>,
+}
+
+/// `POST /_admin/twitter/import-chunk` — 管理画面でブラウザ側解析した `tweets.js` の分割バッチを受信・保存する。
+/// Nginx のアップロード制限 (16MB) や 1GB VPS のメモリ圧迫を避けるため、1 リクエスト最大 200 件ずつ受け取る。
+pub async fn post_import_twitter_chunk(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Json(payload): Json<ImportChunkRequest>,
+) -> Response {
+    let Some(session) = crate::auth::current_session(&state, &cookies) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "管理者ログインが必要です。" })),
+        )
+            .into_response();
+    };
+    if !verify_csrf(&session, &payload.csrf_token) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "CSRF トークンが一致しません。" })),
+        )
+            .into_response();
+    }
+
+    let cfg = state.twitter_config.get();
+    if cfg.handles.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "先に「対象ハンドル」を登録・保存してから取り込んでください。"
+            })),
+        )
+            .into_response();
+    }
+
+    let now_iso = Utc::now().with_timezone(&jst_offset()).to_rfc3339();
+    let label = payload
+        .source_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("archive");
+    let mut valid = Vec::new();
+    let mut rejected = 0usize;
+    let mut days_set = BTreeSet::new();
+
+    for raw in payload.tweets.into_iter().take(200) {
+        if let Some(item) = validate_incoming_tweet(raw, &cfg, Some(label), &now_iso) {
+            if let Ok(parsed) = DateTime::parse_from_rfc3339(&item.created_at) {
+                days_set.insert(
+                    twitter_day_for_timestamp(parsed, cfg.cutoff_hour)
+                        .format("%Y-%m-%d")
+                        .to_string(),
+                );
+            }
+            valid.push(item);
+        } else {
+            rejected += 1;
+        }
+    }
+
+    let (accepted, duplicates) = if valid.is_empty() {
+        (0, 0)
+    } else {
+        match state.twitter_inbox.ingest_items(valid) {
+            Ok(counts) => counts,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("保存に失敗しました: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    (
+        StatusCode::OK,
+        Json(ImportChunkResponse {
+            accepted,
+            duplicates,
+            rejected,
+            affected_days: days_set.into_iter().collect(),
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct GenerateBatchRequest {
+    pub csrf_token: String,
+    #[serde(default)]
+    pub days: Vec<String>,
+    #[serde(default)]
+    pub start_day: Option<String>,
+    #[serde(default)]
+    pub end_day: Option<String>,
+    #[serde(default = "default_true")]
+    pub skip_up_to_date: bool,
+}
+
+#[derive(Serialize)]
+pub struct GenerateBatchResponse {
+    pub queued: usize,
+    pub skipped_already_running: usize,
+    pub skipped_up_to_date: usize,
+    pub skipped_empty: usize,
+    pub max_concurrency: usize,
+}
+
+/// `POST /_admin/twitter/generate-batch` — 指定した日付一覧または期間 (`start_day`〜`end_day`) を生成キューへ一括投入する。
+pub async fn post_generate_twitter_batch(
+    State(state): State<Arc<AppState>>,
+    cookies: Cookies,
+    Json(payload): Json<GenerateBatchRequest>,
+) -> Response {
+    let Some(session) = crate::auth::current_session(&state, &cookies) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "管理者ログインが必要です。" })),
+        )
+            .into_response();
+    };
+    if !verify_csrf(&session, &payload.csrf_token) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "CSRF トークンが一致しません。" })),
+        )
+            .into_response();
+    }
+    if state.twitter_env.openkodo_api_key.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "OPENKODO_API_KEY が未設定のため生成を実行できません。"
+            })),
+        )
+            .into_response();
+    }
+
+    let start_day = payload
+        .start_day
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let end_day = payload
+        .end_day
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(s) = start_day
+        && !is_valid_diary_date(s)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "開始日は YYYY-MM-DD 形式で指定してください。" })),
+        )
+            .into_response();
+    }
+    if let Some(e) = end_day
+        && !is_valid_diary_date(e)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "終了日は YYYY-MM-DD 形式で指定してください。" })),
+        )
+            .into_response();
+    }
+    if let (Some(s), Some(e)) = (start_day, end_day)
+        && s > e
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "開始日は終了日以前の日付を指定してください。" })),
+        )
+            .into_response();
+    }
+
+    let cfg = state.twitter_config.get();
+    let inbox = state.twitter_inbox.snapshot();
+    let grouped = group_tweets_by_day(&inbox.tweets, cfg.cutoff_hour);
+
+    let candidates: BTreeSet<String> = if !payload.days.is_empty() {
+        payload
+            .days
+            .into_iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| is_valid_diary_date(d))
+            .filter(|d| start_day.is_none_or(|s| d.as_str() >= s))
+            .filter(|d| end_day.is_none_or(|e| d.as_str() <= e))
+            .collect()
+    } else {
+        grouped
+            .keys()
+            .filter(|d| start_day.is_none_or(|s| d.as_str() >= s))
+            .filter(|d| end_day.is_none_or(|e| d.as_str() <= e))
+            .cloned()
+            .collect()
+    };
+
+    let mut queued = 0usize;
+    let mut skipped_already_running = 0usize;
+    let mut skipped_up_to_date = 0usize;
+    let mut skipped_empty = 0usize;
+
+    for day in candidates {
+        let Some(items) = grouped.get(&day) else {
+            skipped_empty += 1;
+            continue;
+        };
+        if items.is_empty() {
+            skipped_empty += 1;
+            continue;
+        }
+        if payload.skip_up_to_date
+            && inbox
+                .summarized_days
+                .get(&day)
+                .is_some_and(|info| info.tweet_count == items.len())
+        {
+            skipped_up_to_date += 1;
+            continue;
+        }
+        match enqueue_twitter_day(Arc::clone(&state), &day) {
+            Ok(true) => queued += 1,
+            Ok(false) => skipped_already_running += 1,
+            Err(_) => skipped_empty += 1,
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(GenerateBatchResponse {
+            queued,
+            skipped_already_running,
+            skipped_up_to_date,
+            skipped_empty,
+            max_concurrency: state.twitter_jobs.max_concurrency(),
+        }),
+    )
+        .into_response()
+}
+
 fn render_twitter_admin_page(
     state: &AppState,
     session: &AdminSession,
@@ -2290,11 +2551,378 @@ fn render_twitter_admin_page(
         escape_html(&cfg.extra_prompt),
     ));
 
+    body.push_str(&format!(
+        "<section id=\"tw-archive-importer\" class=\"cms-form\" \
+         data-csrf=\"{}\" data-cutoff-hour=\"{}\" data-include-replies=\"{}\" \
+         data-include-retweets=\"{}\" data-include-quotes=\"{}\" data-handles=\"{}\" \
+         data-max-concurrency=\"{}\" data-has-openkodo=\"{}\">\n\
+         <h3>アーカイブ（<code>tweets.js</code>）一括インポート・期間指定生成</h3>\n\
+         <p><small>※ X 公式データアーカイブの <code>data/tweets.js</code> をブラウザ内で解析し、150 件ずつ分割送信します（Nginx 16MB 制限を回避）。事前に上の「対象ハンドル」へ対象アカウントを登録して保存してください。引用ツイートはリンク URL のみ、画像は <code>media_url_https</code> を利用します。</small></p>\n\
+         <div id=\"tw-imp-rows\">\n\
+           <p class=\"tw-imp-row\">ハンドル: <input type=\"text\" class=\"tw-imp-handle\" size=\"18\" placeholder=\"例: account_a\"> \
+           <code>tweets.js</code>: <input type=\"file\" class=\"tw-imp-file\" accept=\".js,.json\"> \
+           <small class=\"tw-imp-file-status\">未選択</small></p>\n\
+           <p class=\"tw-imp-row\">ハンドル: <input type=\"text\" class=\"tw-imp-handle\" size=\"18\" placeholder=\"例: account_b\"> \
+           <code>tweets.js</code>: <input type=\"file\" class=\"tw-imp-file\" accept=\".js,.json\"> \
+           <small class=\"tw-imp-file-status\">未選択</small></p>\n\
+         </div>\n\
+         <p><button type=\"button\" id=\"tw-imp-add-row\">ファイル行を追加</button></p>\n\
+         <p>期間（JST {:02}:00 区切り・空欄なら全期間）: \
+         <input id=\"tw-imp-start\" type=\"date\"> 〜 <input id=\"tw-imp-end\" type=\"date\"></p>\n\
+         <p>\n\
+           <label class=\"check-label\"><input type=\"checkbox\" id=\"tw-imp-enqueue\" checked> 取り込み後、対象期間の日記をそのまま生成キューへ入れる（最大 {} 並列）</label><br>\n\
+           <label class=\"check-label\"><input type=\"checkbox\" id=\"tw-imp-skip-done\" checked> 同じ件数で生成済みの日はスキップする</label>\n\
+         </p>\n\
+         <p>\n\
+           <button type=\"button\" id=\"tw-imp-run\">取り込んで期間生成を実行</button> \
+           <button type=\"button\" id=\"tw-imp-gen-only\">取り込み済みデータから期間生成のみ実行</button>\n\
+         </p>\n\
+         <div id=\"tw-imp-preview\" class=\"notice\" hidden></div>\n\
+         <div id=\"tw-imp-status\" class=\"notice\" hidden></div>\n\
+         </section>\n",
+        escape_html(&session.csrf_token),
+        cfg.cutoff_hour,
+        if cfg.include_replies { "1" } else { "0" },
+        if cfg.include_retweets { "1" } else { "0" },
+        if cfg.include_quotes { "1" } else { "0" },
+        escape_html(&cfg.handles.join(",")),
+        state.twitter_jobs.max_concurrency(),
+        if state.twitter_env.openkodo_api_key.is_some() { "1" } else { "0" },
+        cfg.cutoff_hour,
+        state.twitter_jobs.max_concurrency(),
+    ));
+    body.push_str(
+        r#"<script>
+(function () {
+	var box = document.getElementById("tw-archive-importer");
+	if (!box) return;
+	var csrf = box.getAttribute("data-csrf") || "";
+	var cutoffHour = parseInt(box.getAttribute("data-cutoff-hour") || "7", 10);
+	var includeReplies = box.getAttribute("data-include-replies") === "1";
+	var includeRetweets = box.getAttribute("data-include-retweets") === "1";
+	var includeQuotes = box.getAttribute("data-include-quotes") === "1";
+	var allowedHandles = (box.getAttribute("data-handles") || "")
+		.split(",")
+		.map(function (s) { return s.trim().toLowerCase(); })
+		.filter(Boolean);
+	var hasOpenKodo = box.getAttribute("data-has-openkodo") === "1";
+
+	var rowsEl = document.getElementById("tw-imp-rows");
+	var addRowBtn = document.getElementById("tw-imp-add-row");
+	var startEl = document.getElementById("tw-imp-start");
+	var endEl = document.getElementById("tw-imp-end");
+	var enqueueEl = document.getElementById("tw-imp-enqueue");
+	var skipDoneEl = document.getElementById("tw-imp-skip-done");
+	var runBtn = document.getElementById("tw-imp-run");
+	var genOnlyBtn = document.getElementById("tw-imp-gen-only");
+	var previewEl = document.getElementById("tw-imp-preview");
+	var statusEl = document.getElementById("tw-imp-status");
+
+	var parsedByRow = new WeakMap();
+
+	function setNotice(el, msg, isErr) {
+		if (!el) return;
+		el.textContent = msg;
+		el.className = isErr ? "notice error" : "notice";
+		el.hidden = false;
+	}
+	function decodeHtmlEntities(s) {
+		return s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+	}
+	function jstDay(dateObj) {
+		var shifted = new Date(dateObj.getTime() + (9 - cutoffHour) * 3600000);
+		return shifted.toISOString().slice(0, 10);
+	}
+	function parseTweetsJs(raw) {
+		var idx = raw.indexOf("[");
+		if (idx < 0) throw new Error("配列 '[' が見つかりません");
+		var arr = JSON.parse(raw.slice(idx).trim());
+		if (!Array.isArray(arr)) throw new Error("JSON 配列ではありません");
+		var out = [];
+		for (var i = 0; i < arr.length; i++) {
+			var t = arr[i] && arr[i].tweet ? arr[i].tweet : arr[i];
+			if (!t) continue;
+			var id = String(t.id_str || t.id || "").trim();
+			if (!/^\d+$/.test(id)) continue;
+			var dt = new Date(t.created_at || "");
+			if (isNaN(dt.getTime())) continue;
+			var fullText = String(t.full_text || "");
+			var isRt = fullText.indexOf("RT @") === 0 || Boolean(t.retweeted_status);
+			var isReply = Boolean(t.in_reply_to_status_id_str || t.in_reply_to_user_id_str);
+			if (isRt && !includeRetweets) continue;
+			if (isReply && !includeReplies) continue;
+
+			var mediaList = (t.extended_entities && t.extended_entities.media) || (t.entities && t.entities.media) || [];
+			var mediaUrls = [];
+			var mediaSeen = Object.create(null);
+			for (var m = 0; m < mediaList.length; m++) {
+				var item = mediaList[m];
+				if (!item) continue;
+				if (item.url) fullText = fullText.split(item.url).join("");
+				var mu = String(item.media_url_https || "");
+				if (mu.indexOf("https://") === 0 && !mediaSeen[mu]) {
+					mediaSeen[mu] = true;
+					mediaUrls.push(mu);
+				}
+			}
+
+			var urls = (t.entities && t.entities.urls) || [];
+			var isQuote = false;
+			var quotedAuthor = null;
+			var quotedUrl = null;
+			for (var u = 0; u < urls.length; u++) {
+				var ue = urls[u];
+				if (!ue) continue;
+				var expanded = String(ue.expanded_url || "");
+				if (ue.url && expanded) fullText = fullText.split(ue.url).join(expanded);
+				var qm = expanded.match(/^https?:\/\/(?:twitter|x)\.com\/([^\/]+)\/status\/(\d+)/i);
+				if (includeQuotes && qm && qm[2] !== id && !isQuote) {
+					isQuote = true;
+					quotedUrl = expanded;
+					if (qm[1].toLowerCase() !== "i") quotedAuthor = qm[1];
+				}
+			}
+
+			var cleanedText = decodeHtmlEntities(fullText).replace(/[ \t]+$/gm, "").trim();
+			if (!cleanedText && !isQuote && mediaUrls.length === 0) continue;
+
+			out.push({
+				id: id,
+				created_at: dt.toISOString(),
+				day: jstDay(dt),
+				text: cleanedText,
+				is_reply: isReply,
+				is_retweet: isRt,
+				is_quote: isQuote,
+				quoted_author: quotedAuthor,
+				quoted_text: null,
+				quoted_url: quotedUrl,
+				media_urls: mediaUrls
+			});
+		}
+		return out;
+	}
+	function collectSelected() {
+		var rows = rowsEl.querySelectorAll(".tw-imp-row");
+		var startDay = startEl.value.trim();
+		var endDay = endEl.value.trim();
+		var items = [];
+		var days = Object.create(null);
+		var missingHandles = [];
+		var unregistered = Object.create(null);
+		var seenIds = Object.create(null);
+		for (var i = 0; i < rows.length; i++) {
+			var row = rows[i];
+			var parsed = parsedByRow.get(row);
+			if (!parsed || !parsed.length) continue;
+			var handle = (row.querySelector(".tw-imp-handle").value || "").trim().replace(/^@+/, "");
+			if (!handle) {
+				missingHandles.push(i + 1);
+				continue;
+			}
+			if (allowedHandles.indexOf(handle.toLowerCase()) < 0) unregistered[handle] = true;
+			for (var j = 0; j < parsed.length; j++) {
+				var tw = parsed[j];
+				if (seenIds[tw.id]) continue;
+				if (startDay && tw.day < startDay) continue;
+				if (endDay && tw.day > endDay) continue;
+				seenIds[tw.id] = true;
+				days[tw.day] = true;
+				items.push({
+					id: tw.id,
+					handle: handle,
+					text: tw.text,
+					created_at: tw.created_at,
+					url: "https://x.com/" + handle + "/status/" + tw.id,
+					is_reply: tw.is_reply,
+					is_retweet: tw.is_retweet,
+					is_quote: tw.is_quote,
+					quoted_author: tw.quoted_author,
+					quoted_text: null,
+					quoted_url: tw.quoted_url,
+					media_urls: tw.media_urls
+				});
+			}
+		}
+		return {
+			items: items,
+			days: Object.keys(days).sort(),
+			missingHandles: missingHandles,
+			unregistered: Object.keys(unregistered)
+		};
+	}
+	function updatePreview(autoFillRange) {
+		var allDays = [];
+		var rows = rowsEl.querySelectorAll(".tw-imp-row");
+		for (var i = 0; i < rows.length; i++) {
+			var p = parsedByRow.get(rows[i]) || [];
+			for (var j = 0; j < p.length; j++) allDays.push(p[j].day);
+		}
+		if (autoFillRange && allDays.length > 0) {
+			allDays.sort();
+			if (!startEl.value) startEl.value = allDays[0];
+			if (!endEl.value) endEl.value = allDays[allDays.length - 1];
+		}
+		var col = collectSelected();
+		if (allDays.length === 0) {
+			previewEl.hidden = true;
+			return;
+		}
+		var msg = "抽出プレビュー: 対象 " + col.items.length + " 件（" + col.days.length + " 日分";
+		if (col.days.length > 0) msg += ": " + col.days[0] + " 〜 " + col.days[col.days.length - 1];
+		msg += "）";
+		var warn = false;
+		if (col.missingHandles.length > 0) {
+			msg += " / ⚠ ハンドル未入力の行: " + col.missingHandles.join(", ");
+			warn = true;
+		}
+		if (col.unregistered.length > 0) {
+			msg += " / ⚠ 上の「対象ハンドル」に未登録（先に保存してください）: " + col.unregistered.join(", ");
+			warn = true;
+		}
+		setNotice(previewEl, msg, warn);
+	}
+	function bindRow(row) {
+		var fileInput = row.querySelector(".tw-imp-file");
+		var handleInput = row.querySelector(".tw-imp-handle");
+		var status = row.querySelector(".tw-imp-file-status");
+		fileInput.addEventListener("change", function () {
+			var file = fileInput.files && fileInput.files[0];
+			if (!file) {
+				parsedByRow.delete(row);
+				status.textContent = "未選択";
+				updatePreview(false);
+				return;
+			}
+			status.textContent = "解析中...";
+			file.text().then(function (raw) {
+				var parsed = parseTweetsJs(raw);
+				parsedByRow.set(row, parsed);
+				status.textContent = "解析完了: " + parsed.length + " 件";
+				updatePreview(true);
+			}).catch(function (err) {
+				parsedByRow.delete(row);
+				status.textContent = "解析失敗: " + err.message;
+				updatePreview(false);
+			});
+		});
+		handleInput.addEventListener("input", function () { updatePreview(false); });
+	}
+	var initialRows = rowsEl.querySelectorAll(".tw-imp-row");
+	for (var r = 0; r < initialRows.length; r++) bindRow(initialRows[r]);
+	startEl.addEventListener("change", function () { updatePreview(false); });
+	endEl.addEventListener("change", function () { updatePreview(false); });
+
+	addRowBtn.addEventListener("click", function () {
+		var p = document.createElement("p");
+		p.className = "tw-imp-row";
+		p.innerHTML = 'ハンドル: <input type="text" class="tw-imp-handle" size="18" placeholder="例: account_c"> <code>tweets.js</code>: <input type="file" class="tw-imp-file" accept=".js,.json"> <small class="tw-imp-file-status">未選択</small>';
+		rowsEl.appendChild(p);
+		bindRow(p);
+	});
+
+	function setButtonsDisabled(disabled) {
+		runBtn.disabled = disabled;
+		genOnlyBtn.disabled = disabled;
+		window.__iswtImporting = disabled;
+	}
+	async function postJson(url, data) {
+		var res = await fetch(url, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(data)
+		});
+		var json = await res.json().catch(function () { return {}; });
+		if (!res.ok) throw new Error(json.error || ("HTTP " + res.status));
+		return json;
+	}
+	async function triggerGenerateBatch(daysList) {
+		if (!hasOpenKodo) throw new Error("OPENKODO_API_KEY が未設定です。");
+		var res = await postJson("/_admin/twitter/generate-batch", {
+			csrf_token: csrf,
+			days: daysList || [],
+			start_day: startEl.value.trim() || null,
+			end_day: endEl.value.trim() || null,
+			skip_up_to_date: skipDoneEl.checked
+		});
+		return res;
+	}
+
+	runBtn.addEventListener("click", async function () {
+		var col = collectSelected();
+		if (col.missingHandles.length > 0) {
+			setNotice(statusEl, "ハンドル名が未入力のファイル行があります（行: " + col.missingHandles.join(", ") + "）。", true);
+			return;
+		}
+		if (col.unregistered.length > 0) {
+			setNotice(statusEl, "上の「対象ハンドル」に未登録です。先に登録して保存してください: " + col.unregistered.join(", "), true);
+			return;
+		}
+		if (col.items.length === 0) {
+			setNotice(statusEl, "送信対象のツイートが 0 件です（ファイル選択と期間を確認してください）。", true);
+			return;
+		}
+		setButtonsDisabled(true);
+		try {
+			var chunkSize = 150;
+			var totalChunks = Math.ceil(col.items.length / chunkSize);
+			var totalAcc = 0, totalDup = 0, totalRej = 0;
+			var affected = Object.create(null);
+			for (var c = 0; c < totalChunks; c++) {
+				setNotice(statusEl, "取り込み中... (" + (c + 1) + "/" + totalChunks + " バッチ)", false);
+				var chunk = col.items.slice(c * chunkSize, (c + 1) * chunkSize);
+				var out = await postJson("/_admin/twitter/import-chunk", {
+					csrf_token: csrf,
+					source_label: "archive",
+					tweets: chunk
+				});
+				totalAcc += out.accepted || 0;
+				totalDup += out.duplicates || 0;
+				totalRej += out.rejected || 0;
+				var ad = out.affected_days || [];
+				for (var d = 0; d < ad.length; d++) affected[ad[d]] = true;
+			}
+			var msg = "取り込み完了: 新規 " + totalAcc + " 件 / 重複 " + totalDup + " 件 / 除外 " + totalRej + " 件";
+			if (enqueueEl.checked) {
+				var affectedDays = Object.keys(affected).sort();
+				if (affectedDays.length > 0) {
+					var gen = await triggerGenerateBatch(affectedDays);
+					msg += " → 生成キュー投入 " + gen.queued + " 日分（実行中スキップ " + gen.skipped_already_running + " / 生成済みスキップ " + gen.skipped_up_to_date + " / 最大 " + gen.max_concurrency + " 並列）";
+				}
+			}
+			setNotice(statusEl, msg + "（2 秒後に画面を更新します）", false);
+			setTimeout(function () { window.location.replace("/_admin/twitter"); }, 2000);
+		} catch (err) {
+			setNotice(statusEl, "エラー: " + err.message, true);
+			setButtonsDisabled(false);
+		}
+	});
+
+	genOnlyBtn.addEventListener("click", async function () {
+		setButtonsDisabled(true);
+		try {
+			var gen = await triggerGenerateBatch([]);
+			setNotice(
+				statusEl,
+				"期間生成キュー投入: " + gen.queued + " 日分（実行中スキップ " + gen.skipped_already_running + " / 生成済みスキップ " + gen.skipped_up_to_date + " / 空スキップ " + gen.skipped_empty + " / 最大 " + gen.max_concurrency + " 並列）。2 秒後に更新します…",
+				false
+			);
+			setTimeout(function () { window.location.replace("/_admin/twitter"); }, 2000);
+		} catch (err) {
+			setNotice(statusEl, "エラー: " + err.message, true);
+			setButtonsDisabled(false);
+		}
+	});
+})();
+</script>
+"#,
+    );
+
     body.push_str("<h3>日別まとめステータス・手動生成</h3>\n");
     if !active_jobs.is_empty() {
         body.push_str(&format!(
             "<div class=\"notice\">バックグラウンド生成を実行中です（処理中／順番待ち: <strong>{}</strong> 件・最大 {} 並列）。5 秒後に自動で画面を更新します…</div>\n\
-             <script>setTimeout(function(){{ window.location.replace(\"/_admin/twitter\"); }}, 5000);</script>\n",
+             <script>setTimeout(function(){{ if (!window.__iswtImporting) window.location.replace(\"/_admin/twitter\"); }}, 5000);</script>\n",
             active_jobs.len(),
             state.twitter_jobs.max_concurrency(),
         ));
