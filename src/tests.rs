@@ -2757,3 +2757,80 @@ async fn twitter_incremental_regeneration_preserves_existing_draft_when_tweets_g
     assert!(!sys3.contains("既存記事の追記・更新ルール"));
     assert!(!usr3.contains("既存タイトル:"));
 }
+
+#[tokio::test]
+async fn youtube_and_nicovideo_embeds_work_and_block_unsafe_urls() {
+    let pages: Vec<PageSummary> = Vec::new();
+    let ctx = WidgetContext {
+        pages: &pages,
+        calendar_ym: None,
+    };
+
+    let md = "\
+# 動画埋め込みテスト
+
+{{youtube:dQw4w9WgXcQ}}
+
+{{youtube:https://www.youtube.com/watch?v=abcdefghijk&t=1m30s}}
+
+{{youtube:https://youtu.be/9bZkp7q19f0?t=45}}
+
+{{youtube:https://www.youtube.com/shorts/12345678901}}
+
+{{nicovideo:sm9}}
+
+{{nico:https://www.nicovideo.jp/watch/SO12345678?from=75}}
+
+{{nicovideo:https://nico.ms/nm42}}
+
+{{youtube:javascript:alert(1)}}
+
+{{youtube:https://evil.example.com/watch?v=dQw4w9WgXcQ}}
+
+{{nicovideo:https://evil.example.com/watch/sm9}}
+
+```
+{{youtube:dQw4w9WgXcQ}}
+{{nicovideo:sm9}}
+```
+";
+
+    let html = render_markdown_with_widgets(md, &ctx);
+
+    // YouTube 埋め込み: Bare ID / watch?v=&t= / youtu.be / shorts すべて iframe 化＋Error 153 対策付き
+    assert!(html.contains("<div class=\"video-embed video-embed-youtube\">"));
+    assert!(html.contains("src=\"https://www.youtube.com/embed/dQw4w9WgXcQ?rel=0\""));
+    assert!(html.contains("src=\"https://www.youtube.com/embed/abcdefghijk?start=90&rel=0\""));
+    assert!(html.contains("src=\"https://www.youtube.com/embed/9bZkp7q19f0?start=45&rel=0\""));
+    assert!(html.contains("src=\"https://www.youtube.com/embed/12345678901?rel=0\""));
+    assert!(html.contains("referrerpolicy=\"strict-origin-when-cross-origin\""));
+
+    // ニコニコ動画埋め込み: sm9 / 大文字 so... + from= / nico.ms / {{nico:...}} 短縮エイリアス
+    assert!(html.contains("<div class=\"video-embed video-embed-nicovideo\">"));
+    assert!(html.contains("src=\"https://embed.nicovideo.jp/watch/sm9\""));
+    assert!(html.contains("src=\"https://embed.nicovideo.jp/watch/so12345678?from=75\""));
+    assert!(html.contains("src=\"https://embed.nicovideo.jp/watch/nm42\""));
+
+    // 不正URL・別ドメイン・JavaScriptスキームは iframe 化されずテキストのまま安全に残る
+    assert_eq!(html.matches("<iframe ").count(), 7);
+    assert!(!html.contains("src=\"https://evil.example.com"));
+    assert!(!html.contains("src=\"javascript:"));
+    assert!(html.contains("{{youtube:javascript:alert(1)}}"));
+    assert!(html.contains("{{youtube:https://evil.example.com/watch?v=dQw4w9WgXcQ}}"));
+    assert!(html.contains("{{nicovideo:https://evil.example.com/watch/sm9}}"));
+
+    // コードブロック内は展開されない
+    assert!(html.contains("<code>{{youtube:dQw4w9WgXcQ}}\n{{nicovideo:sm9}}\n</code>"));
+
+    // エディタ画面にも動画埋め込み入力欄と説明が出る
+    let (app, _guard, _) = setup_test_app(true);
+    let (cookie, _) = login_and_get_cookie_and_csrf(&app).await;
+    let (status, diary_html) = send_get(&app, "/_admin/diary", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(diary_html.contains("class='editor-video-input'"));
+    assert!(diary_html.contains("class='editor-video-btn'"));
+    let (status, new_html) = send_get(&app, "/_admin/new", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(new_html.contains("class='editor-video-input'"));
+    assert!(new_html.contains("youtube:URLまたはID"));
+}

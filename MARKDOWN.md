@@ -199,3 +199,5 @@ $$
 | `{{search}}` | サイト内検索フォーム | `/search` へ送信 |
 | `{{moecounter}}` | 自前アクセスカウンター | 既定名 `standard-dev`・既定テーマ `rule34` |
 | `{{moecounter:名前:テーマ}}` | 名前・テーマ指定カウンター | 半角英数字・`-`・`_`・`.` のみ（64 文字以内） |
+| `{{youtube:URLまたはID}}` | YouTube 動画埋め込み | `watch?v=` / `youtu.be/` / `shorts/` / `live/` / 11文字 ID・`?t=` / `?start=` 対応 |
+| `{{nicovideo:URLまたはID}}` | ニコニコ動画埋め込み | `nicovideo.jp/watch/` / `nico.ms/` / `sm...`・`nm...`・`so...` / `?from=` 対応（`{{nico:...}}` も可） |

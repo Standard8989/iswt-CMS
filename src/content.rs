@@ -699,7 +699,8 @@ fn render_editor_page(
          <small>差し込みタグ: <code>{{{{recent}}}}</code> / <code>{{{{recent:10}}}}</code>（最近の更新）、\
          <code>{{{{pagelist}}}}</code>（ページ一覧）、<code>{{{{calendar}}}}</code>（月間カレンダー）、\
          <code>{{{{tags}}}}</code>（タグ一覧）、<code>{{{{search}}}}</code>（検索窓）、\
-         <code>{{{{moecounter}}}}</code> / <code>{{{{moecounter:名前:rule34}}}}</code>（カウンター）<br>\
+         <code>{{{{moecounter}}}}</code> / <code>{{{{moecounter:名前:rule34}}}}</code>（カウンター）、\
+         <code>{{{{youtube:URLまたはID}}}}</code> / <code>{{{{nicovideo:URLまたはID}}}}</code>（動画埋め込み）<br>\
          記事にタグを付けたい場合は <code>&lt;!-- tags: rust, web --&gt;</code> の行を入れます。</small></p>\n\
          <p><input type='submit' value='保存する'></p>\n\
          </form>\n",

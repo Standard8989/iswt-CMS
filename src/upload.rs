@@ -285,6 +285,11 @@ pub fn render_editor_attachment_panel(
          <input type='file' class='editor-file-input' multiple accept='{}'></label>\n\
          <span class='editor-attach-status' aria-live='polite'></span>\n\
          </div>\n\
+         <div class='editor-video-row'>\n\
+         <label class='editor-video-label'>YouTube / ニコニコ動画埋め込み: \
+         <input type='text' class='editor-video-input' size='36' placeholder='例: https://youtu.be/... または sm9'></label>\n\
+         <button type='button' class='editor-video-btn'>動画タグを挿入</button>\n\
+         </div>\n\
          <div class='editor-attach-hint'><small>※ 選んだファイルはその場でアップロードされ、カーソル位置に <code>![...](/data/...)</code> が入ります（本文欄への画像貼り付け <code>Ctrl+V</code>・ドラッグ＆ドロップも対応 / 最大 10 MiB / <a href='/_admin/files' target='_blank' rel='noopener noreferrer'>ファイル管理</a>）。</small></div>\n\
          <details class='editor-existing-files'>\n\
          <summary>アップロード済みファイルから挿入 (<span class='editor-file-count'>{}</span>件)</summary>\n\
@@ -308,6 +313,8 @@ pub fn render_editor_attachment_panel(
          \t\tvar fileList = panel.querySelector(\".editor-file-list\");\n\
          \t\tvar countEl = panel.querySelector(\".editor-file-count\");\n\
          \t\tvar emptyMsg = panel.querySelector(\".editor-no-files\");\n\
+         \t\tvar videoInput = panel.querySelector(\".editor-video-input\");\n\
+         \t\tvar videoBtn = panel.querySelector(\".editor-video-btn\");\n\
          \t\tvar hasCursor = false;\n\
          \t\tvar lastStart = 0;\n\
          \t\tvar lastEnd = 0;\n\
@@ -434,6 +441,40 @@ pub fn render_editor_attachment_panel(
          \t\t\t}}\n\
          \t\t}}\n\
          \t}});\n\
+         \tfunction detectVideoSnippet(raw) {{\n\
+         \t\tvar s = String(raw || \"\").trim();\n\
+         \t\tif (!s) return \"\";\n\
+         \t\tvar lower = s.toLowerCase();\n\
+         \t\tif ((lower.indexOf(\"{{{{youtube:\") === 0 || lower.indexOf(\"{{{{nicovideo:\") === 0 || lower.indexOf(\"{{{{nico:\") === 0) && s.slice(-2) === \"}}}}\") return s;\n\
+         \t\tif (/(?:^|\\/\\/|\\.)(nicovideo\\.jp|nico\\.ms)(?:\\/|$)/i.test(s)) return \"{{{{nicovideo:\" + s + \"}}}}\";\n\
+         \t\tif (/(?:^|\\/\\/|\\.)(youtube\\.com|youtu\\.be|youtube-nocookie\\.com)(?:\\/|$)/i.test(s)) return \"{{{{youtube:\" + s + \"}}}}\";\n\
+         \t\tif (/^(?:sm|nm|so|ss)\\d+$/i.test(s)) return \"{{{{nicovideo:\" + lower + \"}}}}\";\n\
+         \t\tif (s.length === 11 && /^[A-Za-z0-9_-]+$/.test(s)) return \"{{{{youtube:\" + s + \"}}}}\";\n\
+         \t\tif (/^\\d+$/.test(s)) return \"{{{{nicovideo:\" + s + \"}}}}\";\n\
+         \t\treturn \"\";\n\
+         \t}}\n\
+         \tfunction insertVideoFromInput() {{\n\
+         \t\tif (!videoInput) return;\n\
+         \t\tvar snippet = detectVideoSnippet(videoInput.value);\n\
+         \t\tif (!snippet) {{\n\
+         \t\t\tsetStatus(\"YouTube / ニコニコ動画の URL または ID を入力してください。\", true);\n\
+         \t\t\treturn;\n\
+         \t\t}}\n\
+         \t\tinsertAtCursor(snippet);\n\
+         \t\tvideoInput.value = \"\";\n\
+         \t\tsetStatus(\"動画埋め込みタグを挿入しました。\", false);\n\
+         \t}}\n\
+         \tif (videoBtn) {{\n\
+         \t\tvideoBtn.addEventListener(\"click\", insertVideoFromInput);\n\
+         \t}}\n\
+         \tif (videoInput) {{\n\
+         \t\tvideoInput.addEventListener(\"keydown\", function (e) {{\n\
+         \t\t\tif (e.key === \"Enter\") {{\n\
+         \t\t\t\te.preventDefault();\n\
+         \t\t\t\tinsertVideoFromInput();\n\
+         \t\t\t}}\n\
+         \t\t}});\n\
+         \t}}\n\
          \ttextarea.addEventListener(\"paste\", function (e) {{\n\
          \t\tvar cd = e.clipboardData;\n\
          \t\tif (!cd) return;\n\

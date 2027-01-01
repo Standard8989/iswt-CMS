@@ -297,20 +297,16 @@ pub(crate) fn fence_marker(trimmed: &str) -> Option<char> {
 fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<String> {
     // `strip_prefix` / `strip_suffix` は前後の一致文字だけ剥がし、一致しなければ `None` を返す。
     let inner = trimmed.strip_prefix("{{")?.strip_suffix("}}")?.trim();
-    let mut parts = inner.split(':').map(str::trim);
-    let kind = parts.next()?;
+    // 動画ウィジェット等は引数に `https://...`（コロンを含む URL）を渡すため、
+    // 最初に 1 回だけ `:` で種別と残りを分離する。
+    let (kind, rest_opt) = match inner.split_once(':') {
+        Some((k, r)) => (k.trim(), Some(r.trim())),
+        None => (inner, None),
+    };
 
     match kind {
         "recent" => {
-            let count = match parts.next() {
-                Some(raw) => {
-                    if parts.next().is_some() {
-                        return None;
-                    }
-                    raw.parse::<usize>().ok()?.clamp(1, MAX_RECENT_LIMIT)
-                }
-                None => DEFAULT_RECENT_LIMIT,
-            };
+            let count = parse_optional_count_arg(rest_opt, DEFAULT_RECENT_LIMIT)?;
             // Twitter 日記は通常ページ一覧・最近の更新からは分離し、専用ウィジェット {{twitter_recent}} へ出す。
             let recent_pages: Vec<_> = ctx
                 .pages
@@ -322,15 +318,7 @@ fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<Stri
             Some(render_page_links(&recent_pages))
         }
         "twitter_recent" => {
-            let count = match parts.next() {
-                Some(raw) => {
-                    if parts.next().is_some() {
-                        return None;
-                    }
-                    raw.parse::<usize>().ok()?.clamp(1, MAX_RECENT_LIMIT)
-                }
-                None => DEFAULT_RECENT_LIMIT,
-            };
+            let count = parse_optional_count_arg(rest_opt, DEFAULT_RECENT_LIMIT)?;
             let mut twitter_pages: Vec<_> = ctx
                 .pages
                 .iter()
@@ -346,7 +334,7 @@ fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<Stri
             Some(render_page_links(&twitter_pages))
         }
         "pagelist" => {
-            if parts.next().is_some() {
+            if rest_opt.is_some() {
                 return None;
             }
             let regular_pages: Vec<_> = ctx
@@ -358,26 +346,27 @@ fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<Stri
             Some(render_page_links(&regular_pages))
         }
         "calendar" => {
-            let ym = parse_calendar_ym_arg(&mut parts, ctx.calendar_ym)?;
+            let ym = parse_calendar_ym_arg(rest_opt, ctx.calendar_ym)?;
             Some(render_calendar_html(ctx.pages, ym))
         }
         "twitter_calendar" => {
-            let ym = parse_calendar_ym_arg(&mut parts, ctx.calendar_ym)?;
+            let ym = parse_calendar_ym_arg(rest_opt, ctx.calendar_ym)?;
             Some(render_twitter_calendar_html(ctx.pages, ym))
         }
         "tags" => {
-            if parts.next().is_some() {
+            if rest_opt.is_some() {
                 return None;
             }
             Some(render_tags_html(ctx.pages))
         }
         "search" => {
-            if parts.next().is_some() {
+            if rest_opt.is_some() {
                 return None;
             }
             Some(render_search_box_html())
         }
         "moecounter" => {
+            let mut parts = rest_opt.into_iter().flat_map(|r| r.split(':')).map(str::trim);
             let name = parts
                 .next()
                 .filter(|s| !s.is_empty())
@@ -401,23 +390,239 @@ fn try_render_widget_line(trimmed: &str, ctx: &WidgetContext<'_>) -> Option<Stri
                 escape_html(theme)
             ))
         }
+        "youtube" => render_youtube_embed(rest_opt?),
+        "nicovideo" | "nico" => render_nicovideo_embed(rest_opt?),
         _ => None,
     }
 }
 
-fn parse_calendar_ym_arg<'a>(
-    parts: &mut impl Iterator<Item = &'a str>,
+fn parse_optional_count_arg(rest_opt: Option<&str>, default_count: usize) -> Option<usize> {
+    match rest_opt {
+        Some(raw) => {
+            if raw.contains(':') {
+                return None;
+            }
+            Some(raw.parse::<usize>().ok()?.clamp(1, MAX_RECENT_LIMIT))
+        }
+        None => Some(default_count),
+    }
+}
+
+fn parse_calendar_ym_arg(
+    rest_opt: Option<&str>,
     default_ym: Option<(i32, u32)>,
 ) -> Option<Option<(i32, u32)>> {
-    match parts.next() {
+    match rest_opt {
         Some(raw) => {
-            if parts.next().is_some() {
+            if raw.contains(':') {
                 return None;
             }
             Some(Some(crate::blog::parse_year_month(Some(raw))?))
         }
         None => Some(default_ym),
     }
+}
+
+fn is_valid_youtube_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn normalize_nicovideo_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 24 || !trimmed.is_ascii() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let is_prefixed = bytes.len() >= 3
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1].is_ascii_lowercase()
+        && bytes[2..].iter().all(|b| b.is_ascii_digit());
+    let is_numeric = !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_digit());
+    if is_prefixed || is_numeric {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+fn split_embed_url<'a>(
+    raw: &'a str,
+    allowed_hosts: &[&str],
+) -> Option<(String, &'a str, &'a str, &'a str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let without_scheme = if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else if trimmed.contains("://") || trimmed.starts_with("javascript:") || trimmed.starts_with("data:") {
+        return None;
+    } else {
+        trimmed
+    };
+
+    let (before_frag, frag) = match without_scheme.split_once('#') {
+        Some((a, b)) => (a, b),
+        None => (without_scheme, ""),
+    };
+    let (host_and_path, query) = match before_frag.split_once('?') {
+        Some((a, b)) => (a, b),
+        None => (before_frag, ""),
+    };
+    let (host_raw, path) = match host_and_path.find('/') {
+        Some(idx) => (&host_and_path[..idx], &host_and_path[idx..]),
+        None => (host_and_path, "/"),
+    };
+    let host = host_raw.to_ascii_lowercase();
+    if !allowed_hosts.iter().any(|h| *h == host) {
+        return None;
+    }
+    Some((host, path, query, frag))
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case(key)
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_video_timestamp_secs(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = s.parse::<u64>().ok()?;
+        return (secs > 0).then_some(secs);
+    }
+    let mut total: u64 = 0;
+    let mut num_buf: u64 = 0;
+    let mut saw_digit = false;
+    for ch in s.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            saw_digit = true;
+            num_buf = num_buf.checked_mul(10)?.checked_add(u64::from(d))?;
+            continue;
+        }
+        if !saw_digit {
+            return None;
+        }
+        let mult = match ch.to_ascii_lowercase() {
+            'h' => 3600,
+            'm' => 60,
+            's' => 1,
+            _ => return None,
+        };
+        total = total.checked_add(num_buf.checked_mul(mult)?)?;
+        num_buf = 0;
+        saw_digit = false;
+    }
+    if saw_digit {
+        total = total.checked_add(num_buf)?;
+    }
+    (total > 0).then_some(total)
+}
+
+fn parse_youtube_embed_spec(raw: &str) -> Option<(String, Option<u64>)> {
+    let trimmed = raw.trim();
+    if is_valid_youtube_id(trimmed) {
+        return Some((trimmed.to_string(), None));
+    }
+    const YT_HOSTS: &[&str] = &[
+        "youtu.be",
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtube-nocookie.com",
+        "www.youtube-nocookie.com",
+    ];
+    let (host, path, query, frag) = split_embed_url(trimmed, YT_HOSTS)?;
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let candidate_id = if host == "youtu.be" {
+        segments.first().copied()?
+    } else if matches!(segments.first().copied(), Some("watch")) {
+        query_param(query, "v")?
+    } else if matches!(
+        segments.first().copied(),
+        Some("embed" | "shorts" | "live" | "v")
+    ) {
+        segments.get(1).copied()?
+    } else {
+        return None;
+    };
+    if !is_valid_youtube_id(candidate_id) {
+        return None;
+    }
+    let start_secs = query_param(query, "start")
+        .or_else(|| query_param(query, "t"))
+        .or_else(|| query_param(frag, "t"))
+        .and_then(parse_video_timestamp_secs);
+    Some((candidate_id.to_string(), start_secs))
+}
+
+fn parse_nicovideo_embed_spec(raw: &str) -> Option<(String, Option<u64>)> {
+    let trimmed = raw.trim();
+    if let Some(id) = normalize_nicovideo_id(trimmed) {
+        return Some((id, None));
+    }
+    const NICO_HOSTS: &[&str] = &[
+        "nico.ms",
+        "nicovideo.jp",
+        "www.nicovideo.jp",
+        "sp.nicovideo.jp",
+        "embed.nicovideo.jp",
+    ];
+    let (host, path, query, _) = split_embed_url(trimmed, NICO_HOSTS)?;
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let candidate = if host == "nico.ms" {
+        segments.first().copied()?
+    } else if matches!(segments.first().copied(), Some("watch")) {
+        segments.get(1).copied()?
+    } else {
+        return None;
+    };
+    let id = normalize_nicovideo_id(candidate)?;
+    let from_secs = query_param(query, "from").and_then(parse_video_timestamp_secs);
+    Some((id, from_secs))
+}
+
+fn render_youtube_embed(raw: &str) -> Option<String> {
+    let (id, start_secs) = parse_youtube_embed_spec(raw)?;
+    let src = match start_secs {
+        Some(secs) => format!("https://www.youtube.com/embed/{id}?start={secs}&rel=0"),
+        None => format!("https://www.youtube.com/embed/{id}?rel=0"),
+    };
+    // YouTube 埋め込みの Error 153 回避のため `referrerpolicy="strict-origin-when-cross-origin"` を明示する。
+    Some(format!(
+        "<div class=\"video-embed video-embed-youtube\">\n\
+         <iframe src=\"{src}\" title=\"YouTube video player\" referrerpolicy=\"strict-origin-when-cross-origin\" allow=\"accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share\" allowfullscreen loading=\"lazy\"></iframe>\n\
+         </div>\n"
+    ))
+}
+
+fn render_nicovideo_embed(raw: &str) -> Option<String> {
+    let (id, from_secs) = parse_nicovideo_embed_spec(raw)?;
+    let src = match from_secs {
+        Some(secs) => format!("https://embed.nicovideo.jp/watch/{id}?from={secs}"),
+        None => format!("https://embed.nicovideo.jp/watch/{id}"),
+    };
+    Some(format!(
+        "<div class=\"video-embed video-embed-nicovideo\">\n\
+         <iframe src=\"{src}\" title=\"ニコニコ動画プレイヤー\" referrerpolicy=\"strict-origin-when-cross-origin\" allow=\"autoplay; fullscreen; picture-in-picture\" allowfullscreen loading=\"lazy\"></iframe>\n\
+         </div>\n"
+    ))
 }
 
 fn render_page_links(pages: &[PageSummary]) -> String {

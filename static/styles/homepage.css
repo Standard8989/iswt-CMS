@@ -441,6 +441,26 @@ div.ccenter div.counter img {
 	max-height: none;
 }
 
+div.ccenter div.video-embed {
+	width: 100%;
+	max-width: 640px;
+	aspect-ratio: 16 / 9;
+	margin: 0.5em 0 0.7em;
+	border: 1px solid #99d;
+	background-color: #000;
+	box-sizing: border-box;
+}
+div.ccenter div.video-embed iframe {
+	display: block;
+	width: 100%;
+	height: 100%;
+	border: 0;
+}
+div.entry > div.video-embed {
+	margin: 0.5em 0.8em 0.7em;
+	max-width: min(calc(100% - 1.6em), 640px);
+}
+
 div.ccenter blockquote {
 	margin: 0.5em 0.8em;
 	padding: 0.3em 0.8em;
@@ -576,7 +596,15 @@ div.editor-attach-row {
 	align-items: center;
 	gap: 0.5em;
 }
-label.editor-file-label {
+div.editor-video-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.4em;
+	margin-top: 0.3em;
+}
+label.editor-file-label,
+label.editor-video-label {
 	font-weight: bold;
 }
 span.editor-attach-status {
