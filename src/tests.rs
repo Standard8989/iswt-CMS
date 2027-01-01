@@ -4077,6 +4077,7 @@ async fn dated_section_index_supports_numbered_pagination_and_preserves_filters(
     assert!(p1.contains("<a href=\"/twitter/?page=2\">2</a>"));
     assert!(p1.contains("次へ &raquo;"));
     assert!(p1.contains("全 25 件 / 1〜20 件目"));
+    assert!(p1.rfind("テスト日記06").unwrap() < p1.find("<h2>タグ一覧</h2>").unwrap());
 
     // 2 ページ目: 残り 5 件 (5..=1) + `前へ` `1` `2`
     let (st, p2) = send_get(&app, "/twitter/?page=2", None).await;

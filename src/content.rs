@@ -662,13 +662,6 @@ fn render_dated_section_index(
         .cloned()
         .collect();
     let is_twitter_section = cfg.prefix == "twitter/";
-    if !section_only.is_empty() {
-        if is_twitter_section {
-            body.push_str(&render_twitter_tags_html(&section_only));
-        } else {
-            body.push_str(&render_tags_html(&section_only));
-        }
-    }
 
     if entries.is_empty() {
         body.push_str(&format!("<p>{}</p>\n", escape_html(cfg.empty_message)));
@@ -728,6 +721,15 @@ fn render_dated_section_index(
         }
 
         body.push_str(&pagination_html);
+    }
+
+    if !section_only.is_empty() {
+        body.push_str("<h2>タグ一覧</h2>\n");
+        if is_twitter_section {
+            body.push_str(&render_twitter_tags_html(&section_only));
+        } else {
+            body.push_str(&render_tags_html(&section_only));
+        }
     }
 
     render_layout_for_page(
