@@ -3114,6 +3114,23 @@ async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
     assert!(tw_html_after.contains(&format!("&gt;&gt;#{yui_id} ゆい★AI")));
     assert!(tw_html_after.contains("ゆい☆AI"));
 
+    // 返信コメントに対するゆい自動返信プロンプトに `返信先: #N` と元コメント本文が渡ることを確認
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if state.comments.list_for_slug("twitter/2026-12-28").len() >= 4 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for threaded yui auto-reply");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ai_calls.lock().unwrap().iter().any(|p| {
+        let u = p["messages"][1]["content"].as_str().unwrap_or("");
+        u.contains("コメント番号: #3")
+            && u.contains("返信先: #2 ゆい★AI")
+            && u.contains("返信先コメント本文:")
+            && u.contains("(>>#1 読者 への返信)")
+    }));
+
     // 5. 通常日記以外へのコメントに対する SMTP 通知メール（ヘッダインジェクション除去確認付き）
     let smtp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let smtp_addr = smtp_listener.local_addr().unwrap();
