@@ -517,9 +517,9 @@ pub fn parse_comment_author_and_trip(
 
 pub fn format_author_plain(author: &str, trip: Option<&str>, is_admin_cap: bool) -> String {
     if is_admin_cap {
-        format!("{author} ★管理者")
+        format!("{author}★管理者")
     } else if let Some(t) = trip {
-        format!("{author} ◆{t}")
+        format!("{author}◆{t}")
     } else {
         author.to_string()
     }
@@ -527,7 +527,7 @@ pub fn format_author_plain(author: &str, trip: Option<&str>, is_admin_cap: bool)
 
 pub fn format_comment_author_plain(comment: &CommentItem) -> String {
     if comment.is_ai_reply {
-        format!("{} ★AI", comment.author)
+        format!("{}★AI", comment.author)
     } else {
         format_author_plain(&comment.author, comment.trip.as_deref(), comment.is_admin_cap)
     }
@@ -818,7 +818,7 @@ async fn generate_and_post_yui_reply(
     };
 
     let commenter_label = if trigger.is_admin_cap {
-        format!("{} ★管理者（お兄ちゃん本人！）", trigger.author)
+        format!("{}★管理者（お兄ちゃん本人！）", trigger.author)
     } else {
         format_author_plain(&trigger.author, trigger.trip.as_deref(), false)
     };
@@ -1162,11 +1162,11 @@ fn render_single_comment_html(
         "comment-item"
     };
     let trip_or_cap_html = if comment.is_admin_cap {
-        " <span class=\"comment-cap\">★管理者</span>".to_string()
+        "<span class=\"comment-cap\">★管理者</span>".to_string()
     } else if comment.is_ai_reply {
-        " <span class=\"comment-ai-badge\">★AI</span>".to_string()
+        "<span class=\"comment-ai-badge\">★AI</span>".to_string()
     } else if let Some(ref t) = comment.trip {
-        format!(" <span class=\"comment-trip\">◆{}</span>", escape_html(t))
+        format!("<span class=\"comment-trip\">◆{}</span>", escape_html(t))
     } else {
         String::new()
     };

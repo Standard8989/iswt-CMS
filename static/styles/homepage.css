@@ -573,8 +573,6 @@ strong.comment-author {
 span.comment-trip {
 	color: #060;
 	font-weight: bold;
-	font-family: monospace;
-	font-size: 0.95em;
 }
 span.comment-cap {
 	color: #b00;

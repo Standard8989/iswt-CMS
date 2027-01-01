@@ -3063,10 +3063,10 @@ async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
     assert_eq!(tw_comments[1].parent_id, Some(tw_comments[0].id));
     assert!(tw_comments[1].body.contains("バケツプリン"));
 
-    // ゆい自動返信は `ゆい ★AI` として表示され、なりすまし入力 `ゆい★AI` は `ゆい☆AI` になる
+    // ゆい自動返信は `ゆい★AI` として表示され、なりすまし入力 `ゆい★AI` は `ゆい☆AI` になる
     let (status, tw_html) = send_get(&app, "/twitter/2026-12-28.html", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(tw_html.contains("<strong class=\"comment-author\">ゆい</strong> <span class=\"comment-ai-badge\">★AI</span>"));
+    assert!(tw_html.contains("<strong class=\"comment-author\">ゆい</strong><span class=\"comment-ai-badge\">★AI</span>"));
     assert!(!tw_html.contains("[AI自動返信]"));
     let yui_id = tw_comments[1].id;
     let (st, _, _) = send_comment_post_with_ip(
@@ -3084,7 +3084,7 @@ async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
     assert_eq!(st, StatusCode::SEE_OTHER);
     let (status, tw_html_after) = send_get(&app, "/twitter/2026-12-28.html", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(tw_html_after.contains(&format!("&gt;&gt;#{yui_id} ゆい ★AI")));
+    assert!(tw_html_after.contains(&format!("&gt;&gt;#{yui_id} ゆい★AI")));
     assert!(tw_html_after.contains("ゆい☆AI"));
 
     // 5. 通常日記以外へのコメントに対する SMTP 通知メール（ヘッダインジェクション除去確認付き）
@@ -3294,10 +3294,10 @@ async fn comments_tripcode_anti_spoof_and_admin_cap_work() {
     assert_eq!(cap.name, "standard");
     assert_eq!(cap.trip, None);
     assert!(cap.is_admin_cap);
-    assert_eq!(format_author_plain(&cap.name, cap.trip.as_deref(), cap.is_admin_cap), "standard ★管理者");
+    assert_eq!(format_author_plain(&cap.name, cap.trip.as_deref(), cap.is_admin_cap), "standard★管理者");
     assert_eq!(
         format_author_plain("読者", Some(t1.as_str()), false),
-        format!("読者 ◆{t1}")
+        format!("読者◆{t1}")
     );
 
     // 2. HTTP テスト（モック OpenKodo でスパム判定入力とゆい自動返信プロンプトも検証）
@@ -3405,7 +3405,7 @@ async fn comments_tripcode_anti_spoof_and_admin_cap_work() {
             .lock()
             .unwrap()
             .iter()
-            .any(|u| u.contains(&format!("読者 ◆{t1}")) && !u.contains("mysecret"))
+            .any(|u| u.contains(&format!("読者◆{t1}")) && !u.contains("mysecret"))
     );
 
     // なりすまし記号付きコメント（# なし）
@@ -3466,7 +3466,7 @@ async fn comments_tripcode_anti_spoof_and_admin_cap_work() {
     assert_eq!(admin_comment.trip, None);
     let admin_comment_id = admin_comment.id;
 
-    // 管理者キャップコメントへの返信は `>>#ID standard ★管理者` と表示される
+    // 管理者キャップコメントへの返信は `>>#ID standard★管理者` と表示される
     let (st, _, _) = send_comment_post_with_ip(
         &app,
         None,
@@ -3483,10 +3483,10 @@ async fn comments_tripcode_anti_spoof_and_admin_cap_work() {
 
     let (status, about_html) = send_get(&app, "/about.html", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(about_html.contains(&format!("<span class=\"comment-trip\">◆{t1}</span>")));
-    assert!(about_html.contains("<span class=\"comment-cap\">★管理者</span>"));
+    assert!(about_html.contains(&format!("</strong><span class=\"comment-trip\">◆{t1}</span>")));
+    assert!(about_html.contains("</strong><span class=\"comment-cap\">★管理者</span>"));
     assert!(about_html.contains("偽物☆管理者◇abc123"));
-    assert!(about_html.contains(&format!("&gt;&gt;#{admin_comment_id} standard ★管理者")));
+    assert!(about_html.contains(&format!("&gt;&gt;#{admin_comment_id} standard★管理者")));
     assert!(!about_html.contains("mysecret"));
     assert!(!about_html.contains(admin_key));
     assert!(!about_html.contains("data-author=\"読者#"));
@@ -3523,7 +3523,7 @@ async fn comments_tripcode_anti_spoof_and_admin_cap_work() {
             .lock()
             .unwrap()
             .iter()
-            .any(|u| u.contains("お兄ちゃん ★管理者（お兄ちゃん本人！）") && !u.contains(admin_key))
+            .any(|u| u.contains("お兄ちゃん★管理者（お兄ちゃん本人！）") && !u.contains(admin_key))
     );
 
     let raw_json_final = fs::read_to_string(&comments_json_path).unwrap();
