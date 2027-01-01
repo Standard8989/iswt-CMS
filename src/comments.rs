@@ -547,7 +547,7 @@ fn format_display_time(rfc3339: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(rfc3339)
         .map(|dt| {
             dt.with_timezone(&jst_offset())
-                .format("%Y-%m-%d %H:%M")
+                .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
         })
         .unwrap_or_else(|_| rfc3339.to_string())
@@ -1107,6 +1107,23 @@ pub fn render_comments_section(
          \tvar cancelBtn = document.getElementById(\"comment-reply-cancel\");\n\
          \tvar bodyEl = document.getElementById(\"comment-body\");\n\
          \tvar formEl = document.getElementById(\"comment-form\");\n\
+         \tvar authorInput = document.getElementById(\"comment-author\");\n\
+         \tvar AUTHOR_KEY = \"iswt_comment_author\";\n\
+         \tif (authorInput) {{\n\
+         \t\ttry {{\n\
+         \t\t\tvar savedAuthor = localStorage.getItem(AUTHOR_KEY);\n\
+         \t\t\tif (savedAuthor && !authorInput.value) authorInput.value = savedAuthor;\n\
+         \t\t}} catch (err) {{}}\n\
+         \t}}\n\
+         \tif (formEl && authorInput) {{\n\
+         \t\tformEl.addEventListener(\"submit\", function () {{\n\
+         \t\t\ttry {{\n\
+         \t\t\t\tvar val = authorInput.value.trim();\n\
+         \t\t\t\tif (val) localStorage.setItem(AUTHOR_KEY, val);\n\
+         \t\t\t\telse localStorage.removeItem(AUTHOR_KEY);\n\
+         \t\t\t}} catch (err) {{}}\n\
+         \t\t}});\n\
+         \t}}\n\
          \tfunction clearReply() {{\n\
          \t\tif (parentInput) parentInput.value = \"\";\n\
          \t\tif (indicator) indicator.hidden = true;\n\

@@ -3021,6 +3021,13 @@ async fn comments_one_level_reply_ai_spam_yui_autoreply_and_smtp_work() {
     assert!(about_html.contains("&gt;&gt;#2 A"));
     assert!(!about_html.contains("203.0.113.12"));
     assert!(!about_html.contains("203.0.113.10"));
+    assert!(about_html.contains("localStorage.getItem(AUTHOR_KEY)"));
+    assert!(about_html.contains("localStorage.setItem(AUTHOR_KEY, val)"));
+    let comment_date_start = about_html.find("<span class=\"comment-date\">").unwrap() + "<span class=\"comment-date\">".len();
+    let comment_date_end = about_html[comment_date_start..].find("</span>").unwrap() + comment_date_start;
+    let date_str = &about_html[comment_date_start..comment_date_end];
+    assert_eq!(date_str.len(), "2026-12-28 00:00:00".len(), "unexpected comment date format: {date_str}");
+    assert_eq!(date_str.bytes().filter(|&b| b == b':').count(), 2, "expected HH:MM:SS in {date_str}");
 
     // 4. Twitter 日記にコメントすると裏でゆいの自動返信が 1 段返信として付く
     let (status, headers, _) = send_comment_post_with_ip(
