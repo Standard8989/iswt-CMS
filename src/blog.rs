@@ -7,10 +7,10 @@ use std::{
 
 use axum::{
     extract::{RawQuery, State},
-    http::StatusCode,
-    response::Response,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
 };
-use chrono::{Datelike, Local, Months, NaiveDate};
+use chrono::{DateTime, Datelike, Local, Months, NaiveDate, TimeZone, Utc};
 use serde::Deserialize;
 use tower_cookies::Cookies;
 
@@ -1285,4 +1285,184 @@ pub fn make_search_snippet(markdown: &str, terms: &[String]) -> String {
         out.push_str("...");
     }
     out
+}
+
+// ------------------------------------------------------------------
+// RSS 2.0 配信 (`/rss.xml`, `/feed.xml` — 日記・Twitter 日記統合)
+// ------------------------------------------------------------------
+
+const RSS_ITEM_LIMIT: usize = 30;
+const RSS_DESCRIPTION_MAX_CHARS: usize = 500;
+
+fn escape_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        // XML 1.0 で禁止されている制御文字を取り除き、パーサエラーを防ぐ
+        if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn resolve_rss_base_url(state: &AppState, headers: &HeaderMap) -> String {
+    if let Some(ref base) = state.comments.smtp.site_base_url {
+        return base.trim_end_matches('/').to_string();
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "http" | "https"))
+        .unwrap_or(if state.auth.cookie_secure {
+            "https"
+        } else {
+            "http"
+        });
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 253
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+        })
+        .unwrap_or("localhost");
+    format!("{proto}://{host}")
+}
+
+fn build_rss_description(page: &PageSummary) -> String {
+    let raw = if is_twitter_diary_page(page) {
+        crate::twitter::extract_twitter_diary_prose_full(&page.body_text)
+    } else {
+        strip_leading_h1_and_tag_comments(&page.body_text)
+    };
+    let normalized: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() <= RSS_DESCRIPTION_MAX_CHARS {
+        normalized
+    } else {
+        let mut out: String = chars.into_iter().take(RSS_DESCRIPTION_MAX_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn rss_item_pub_date(page: &PageSummary) -> DateTime<chrono::FixedOffset> {
+    let jst = crate::twitter::jst_offset();
+    let modified_jst = DateTime::<Utc>::from(page.modified).with_timezone(&jst);
+    if let Some(date_str) = page.post_date()
+        && let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+    {
+        // 再タグ付け等で更新日時だけ変わっている過去記事は、記事日付を優先して時系列を保つ
+        if modified_jst.date_naive() == date {
+            return modified_jst;
+        }
+        if let Some(noon) = date.and_hms_opt(12, 0, 0)
+            && let Some(dt) = jst.from_local_datetime(&noon).single()
+        {
+            return dt;
+        }
+    }
+    modified_jst
+}
+
+/// `GET /rss.xml`・`/feed.xml` — 通常日記 (`diary/*`) と Twitter 日記 (`twitter/*`) を統合した RSS 2.0 フィード。
+pub async fn show_rss_feed(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let base_url = resolve_rss_base_url(&state, &headers);
+    let site_meta = state.site_config.resolve("");
+    let jst = crate::twitter::jst_offset();
+
+    let mut entries: Vec<PageSummary> = collect_pages(&state.content_dir)
+        .into_iter()
+        .filter(|p| {
+            (p.slug.starts_with("diary/") && p.slug != "diary/index") || is_twitter_diary_page(p)
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.post_date()
+            .cmp(&a.post_date())
+            .then_with(|| b.modified.cmp(&a.modified))
+            .then_with(|| b.slug.cmp(&a.slug))
+    });
+    entries.truncate(RSS_ITEM_LIMIT);
+
+    let last_build = entries
+        .first()
+        .map(rss_item_pub_date)
+        .unwrap_or_else(|| Utc::now().with_timezone(&jst));
+
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n\
+         <channel>\n\
+         <title>{}</title>\n\
+         <link>{}/</link>\n\
+         <description>{}</description>\n\
+         <language>ja</language>\n\
+         <lastBuildDate>{}</lastBuildDate>\n\
+         <atom:link href=\"{}/rss.xml\" rel=\"self\" type=\"application/rss+xml\"/>\n",
+        escape_xml(&site_meta.site_title),
+        escape_xml(&base_url),
+        escape_xml(&site_meta.site_comment),
+        escape_xml(&last_build.to_rfc2822()),
+        escape_xml(&base_url),
+    );
+
+    for page in &entries {
+        let item_url = format!("{base_url}{}", page.url);
+        let pub_date = rss_item_pub_date(page).to_rfc2822();
+        let desc = build_rss_description(page);
+        let kind_cat = if is_twitter_diary_page(page) {
+            "Twitter日記"
+        } else {
+            "日記"
+        };
+
+        xml.push_str(&format!(
+            "<item>\n\
+             <title>{}</title>\n\
+             <link>{}</link>\n\
+             <guid isPermaLink=\"true\">{}</guid>\n\
+             <pubDate>{}</pubDate>\n\
+             <category>{}</category>\n",
+            escape_xml(&page.title),
+            escape_xml(&item_url),
+            escape_xml(&item_url),
+            escape_xml(&pub_date),
+            escape_xml(kind_cat),
+        ));
+        for tag in &page.tags {
+            if !tag.eq_ignore_ascii_case(kind_cat) {
+                xml.push_str(&format!("<category>{}</category>\n", escape_xml(tag)));
+            }
+        }
+        xml.push_str(&format!(
+            "<description>{}</description>\n</item>\n",
+            escape_xml(&desc)
+        ));
+    }
+
+    xml.push_str("</channel>\n</rss>\n");
+
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/rss+xml; charset=UTF-8")],
+        xml,
+    )
+        .into_response()
 }

@@ -191,6 +191,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         // 公開ページ（Phase 1 + 日記一覧 + サイト検索 + 自前アクセスカウンター）
         .route("/", get(content::show_index))
         .route("/search", get(blog::show_search))
+        .route("/rss.xml", get(blog::show_rss_feed))
+        .route("/feed.xml", get(blog::show_rss_feed))
         .route("/_counter/{name}", get(counter::serve_counter_svg))
         .route("/pagelist", get(content::show_pagelist))
         .route("/pagelist.html", get(content::show_pagelist))

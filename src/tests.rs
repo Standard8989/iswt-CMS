@@ -4457,3 +4457,62 @@ async fn twitter_force_retag_uses_unbiased_two_pass_and_synonym_merge() {
     assert!(uni_pos < details_pos);
     assert!(comiket_pos > details_pos);
 }
+
+#[tokio::test]
+async fn rss_feed_combines_diary_and_twitter_diary_sorted_by_date() {
+    let (app, _guard, content_dir) = setup_test_app(false);
+    fs::create_dir_all(content_dir.join("diary")).unwrap();
+    fs::create_dir_all(content_dir.join("twitter")).unwrap();
+    fs::write(
+        content_dir.join("diary/2026-12-20.md"),
+        "# 通常日記テスト & <XML>\n<!-- tags: rust -->\n\n今日は Rust を書いたよ。\n",
+    )
+    .unwrap();
+    fs::write(
+        content_dir.join("twitter/2026-12-21.md"),
+        "# 2026-12-21「Twitter日記テスト」\n<!-- tags: twitter-diary, 艦これ -->\n\n## ゆいの日記\n\n今日はお兄ちゃんが艦これをやってた！\n\n## ツイートログ\n\n- **10:00** `@acct` ログ本文は入れない\n",
+    )
+    .unwrap();
+    fs::write(
+        content_dir.join("about.md"),
+        "# このサイトについて\n\n通常ページは RSS に入らない。\n",
+    )
+    .unwrap();
+
+    let (st, index_html) = send_get(&app, "/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(index_html.contains("type=\"application/rss+xml\""));
+    assert!(index_html.contains("href=\"/rss.xml\""));
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/rss.xml")
+        .header(header::HOST, "example.test")
+        .body(Body::empty())
+        .unwrap();
+    let (st, hdrs, xml) = send_request(&app, req).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hdrs.get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("application/rss+xml")
+    );
+    assert!(xml.contains("<rss version=\"2.0\""));
+    assert!(xml.contains("<title>通常日記テスト &amp; &lt;XML&gt;</title>"));
+    assert!(xml.contains("<link>http://example.test/twitter/2026-12-21.html</link>"));
+    assert!(xml.contains("<category>Twitter日記</category>"));
+    assert!(xml.contains("<category>艦これ</category>"));
+    assert!(xml.contains("<category>日記</category>"));
+    assert!(xml.contains("<category>rust</category>"));
+    assert!(xml.contains("今日はお兄ちゃんが艦これをやってた！"));
+    assert!(!xml.contains("ログ本文は入れない"));
+    assert!(!xml.contains("このサイトについて"));
+    // 新しい日付 (2026-12-21) が先に来る
+    assert!(xml.find("2026-12-21").unwrap() < xml.find("2026-12-20").unwrap());
+
+    // `/feed.xml` エイリアスも同じ RSS を返す
+    let (st_alias, _) = send_get(&app, "/feed.xml", None).await;
+    assert_eq!(st_alias, StatusCode::OK);
+}
